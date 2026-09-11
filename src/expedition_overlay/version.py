@@ -7,7 +7,7 @@ literal on one line.
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Product name, shown wherever a human reads it: window titles, the tray
 # tooltip, notifications and the installer.
