@@ -1,5 +1,22 @@
 # Logbook Lens
 
+[![Latest release](https://img.shields.io/github/v/release/MatyEze/logbook-lens?label=download&style=for-the-badge)](https://github.com/MatyEze/logbook-lens/releases/latest)
+
+## Download
+
+**[Download the installer (LogbookLens-win-Setup.exe)](https://github.com/MatyEze/logbook-lens/releases/latest/download/LogbookLens-win-Setup.exe)**
+
+Double-click it, done. No Python, no .NET, no terminal. Prefer not to install
+anything? Grab the
+[portable zip](https://github.com/MatyEze/logbook-lens/releases/latest/download/LogbookLens-win-Portable.zip)
+instead. All versions are on the
+[Releases page](https://github.com/MatyEze/logbook-lens/releases).
+
+Windows SmartScreen warns on the first run because the build is not code
+signed: click **More info**, then **Run anyway**.
+
+---
+
 Reads the Path of Exile 2 Expedition reward window with Windows OCR and draws
 the current poe.ninja price next to every reward, directly on top of the game.
 
@@ -12,13 +29,13 @@ highlighted in green.
 
 ## Installing a release
 
-Grab the latest build from the
+Both downloads above come from the
 [Releases page](https://github.com/MatyEze/logbook-lens/releases):
 
 - **`LogbookLens-win-Setup.exe`** - the normal choice. It installs per user,
   needs no administrator rights, and adds a Start menu and desktop shortcut.
 - **`LogbookLens-win-Portable.zip`** - unzip it anywhere and run
-  `LogbookLens.exe`. Nothing is written outside the folder and your settings.
+  `Logbook Lens.exe`. Nothing is written outside the folder and your settings.
 
 A release bundles everything it needs: no Python, no .NET and no build step.
 You still need the Windows OCR language pack for your client's language, as
@@ -31,8 +48,7 @@ re-checks every two hours, and this time only tells you: a **Update to
 vX.Y.Z and restart** entry appears in the tray menu and a matching button
 appears in **Settings...**, and nothing happens until you click one of them.
 Windows hides tray notifications while a game is fullscreen, which is exactly
-why the menu entry exists. The portable build checks the same way but has to
-be replaced by hand.
+why the menu entry exists. The portable build updates the same way, in place.
 
 The rest of this file is for running the tool from source.
 
