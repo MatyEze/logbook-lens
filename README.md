@@ -1,0 +1,244 @@
+# Logbook Lens
+
+Reads the Path of Exile 2 Expedition reward window with Windows OCR and draws
+the current poe.ninja price next to every reward, directly on top of the game.
+
+Press the hotkey while the reward window is open. The tool captures the region
+you configured once, reads the reward names, prices them, and shows one price
+plate per row. The overlay disappears on its own when you close the window.
+
+Prices are shown as Exalted Orbs per unit, and the most valuable row is
+highlighted in green.
+
+## Installing a release
+
+Grab the latest build from the
+[Releases page](https://github.com/MatyEze/logbook-lens/releases):
+
+- **`LogbookLens-win-Setup.exe`** - the normal choice. It installs per user,
+  needs no administrator rights, and adds a Start menu and desktop shortcut.
+- **`LogbookLens-win-Portable.zip`** - unzip it anywhere and run
+  `LogbookLens.exe`. Nothing is written outside the folder and your settings.
+
+A release bundles everything it needs: no Python, no .NET and no build step.
+You still need the Windows OCR language pack for your client's language, as
+described under [Requirements](#requirements).
+
+The installed app keeps itself current. On every start it checks GitHub for a
+newer release and, if one is waiting, installs it and restarts before you get
+to use it, so you are never a version behind mid-session. While it runs it
+re-checks every two hours, and this time only tells you: a **Update to
+vX.Y.Z and restart** entry appears in the tray menu and a matching button
+appears in **Settings...**, and nothing happens until you click one of them.
+Windows hides tray notifications while a game is fullscreen, which is exactly
+why the menu entry exists. The portable build checks the same way but has to
+be replaced by hand.
+
+The rest of this file is for running the tool from source.
+
+## Requirements
+
+- Windows 10 (build 19041) or newer. The OCR engine is `Windows.Media.Ocr`, so
+  this tool is Windows only.
+- **The Windows OCR language pack for your game client's language.** English is
+  the default. Install it under
+  *Settings > Time & language > Language & region > (your language) >
+  Language options > Optional features > Optical character recognition*.
+  Any Latin-script language pack works for an English client; the tool checks
+  on startup and tells you if the pack is missing.
+- Python 3.11 or newer.
+- The .NET 8 SDK, once, to build the small OCR helper process.
+- An English (or otherwise Latin-script) game client. The bundled reward
+  dictionary holds English item names.
+
+## Setup
+
+```powershell
+git clone https://github.com/MatyEze/logbook-lens
+cd logbook-lens
+
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+
+# Build the Windows OCR helper (once).
+powershell -ExecutionPolicy Bypass -File scripts\build_ocr_helper.ps1
+```
+
+The helper lands in
+`tools\ExpeditionWindowsOcr\bin\Release\net8.0-windows10.0.19041.0\win-x64\ExpeditionWindowsOcr.exe`
+and is found automatically. Verify your language pack directly if you want to:
+
+```powershell
+& .\tools\ExpeditionWindowsOcr\bin\Release\net8.0-windows10.0.19041.0\win-x64\ExpeditionWindowsOcr.exe --check en-US
+# exit code 0 = the pack is installed, 3 = it is missing
+```
+
+Then start the tool:
+
+```powershell
+.venv\Scripts\python main.py
+```
+
+It runs in the system tray. Its menu has **Scan now**, **Set region**,
+**Settings...** and **Quit**; double-clicking the tray icon also scans.
+
+## First run
+
+1. Start Path of Exile 2 and open an Expedition reward window.
+2. Tray menu > **Set region**, then drag a rectangle around the reward list.
+   Include the left and right edges of the cards, the top of the first card,
+   and the empty space down to the inside bottom of the panel. Leave the panel
+   title and its outer frame out. Press <kbd>Enter</kbd> to confirm.
+3. Tray menu > **Settings...** and set your league.
+4. Open a reward window and press the hotkey.
+
+The region is stored as a fraction of the client rectangle, so it survives a
+resolution change.
+
+## Hotkey
+
+Default: <kbd>Alt</kbd>+<kbd>E</kbd>. Change it under **Settings...** by
+pressing the combination you want. The hotkey is global, so it also works while
+the game has focus.
+
+## Configuration
+
+Settings live in `%APPDATA%\logbook-lens\config.json`:
+
+| Key | Meaning |
+| --- | --- |
+| `hotkey` | Scan hotkey, e.g. `alt+e` |
+| `league` | poe.ninja league name, e.g. `Forbidden Rites` |
+| `ocr_language` | Windows OCR language tag, default `en-US` |
+| `region` | Reward region as `left`/`top`/`right`/`bottom` fractions |
+| `ocr_helper_path` | Optional path to a helper build elsewhere |
+| `overlay.opacity` | Price plate opacity, `0.1`-`1.0` (text stays opaque) |
+| `overlay.font_size` | Price text size |
+
+`EXPEDITION_OCR_HELPER` overrides the helper path for one run.
+
+## How a reward becomes a price
+
+Every stage is allowed to answer "I do not know", and an unknown row is simply
+not given a price. A wrong price is worse than a missing one.
+
+1. Three frames are captured about 220 ms apart, so an animating panel cannot
+   produce a single lucky misread.
+2. Reward cards are found by brightness, which does not depend on the client
+   language.
+3. Each row is binarized, trimmed and rescaled to a fixed text height, then
+   sent to the Windows OCR helper in memory.
+4. The text is folded to lowercase alphanumerics and matched against the
+   bundled reward names. A match is trusted only when it is clearly better than
+   the runner-up, and never when a level or a parenthesized variant is missing.
+5. A row is shown only when two frames agree, or when exactly one frame read it
+   exactly and no other frame disagreed. Rows nothing could read are retried
+   once with three alternative preprocessings.
+6. Confirmed names are priced against the poe.ninja PoE2 Currency Exchange
+   overview (categories: Currency, Expedition, UncutGems, Runes, Verisium),
+   cached for 31 minutes and converted to Exalted Orbs per unit.
+
+## Updating the reward dictionary
+
+`data/expedition_ocr_items.json` holds the English reward names, restricted to
+the current Expedition reward pool. Rebuild it for a new league from an
+official Trade API `items` snapshot:
+
+```powershell
+.venv\Scripts\python scripts\build_ocr_items.py `
+    --en path\to\items_en.json `
+    --league "Your League" `
+    --output data\expedition_ocr_items.json
+```
+
+`--ja path\to\items_ja.json` optionally records the Japanese name of each
+reward as a reference field; it is not used for matching. Names the panel
+cannot drop are listed per league in
+`data/expedition_ocr_excluded_items.json`.
+
+## Development
+
+```powershell
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest
+```
+
+The domain layer (`matching.py`, `pricing.py`, `controller.py`, `config.py`,
+`hotkeys.py`, `updater.py`, `resources.py`) has no Qt imports, so it is tested
+without a screen. Qt lives in `capture.py`, `ocr.py`, `overlay.py`,
+`region_dialog.py`, `settings_dialog.py` and `app.py`.
+
+Running from source is a development build as far as the updater is concerned:
+Velopack has no installation to update, so **Settings...** reports *Updates
+unavailable (development build)* and no check is ever made.
+
+## Building a release
+
+Prerequisites, on top of the ones above:
+
+- `.venv\Scripts\pip install -r requirements-dev.txt` (adds PyInstaller).
+- The Velopack CLI: `dotnet tool install -g vpk`.
+
+Then:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
+```
+
+That runs the test suite, publishes the OCR helper self-contained (so the
+release needs no .NET runtime), freezes the app with PyInstaller in `--onedir`
+mode, which is what Velopack requires to patch an install in place, and packs
+the result into `Releases\`:
+
+| Artifact | Purpose |
+| --- | --- |
+| `LogbookLens-win-Setup.exe` | Installer for new users |
+| `LogbookLens-win-Portable.zip` | No-install copy |
+| `LogbookLens-<version>-full.nupkg` | The package installed copies update to |
+
+Add `-SkipTests` to skip the suite and `-Upload` to publish to GitHub Releases
+(needs `VPK_TOKEN` or `GITHUB_TOKEN` with `contents: write`).
+
+### Cutting a version
+
+1. Bump `__version__` in `src\expedition_overlay\version.py`. It is the single
+   source of truth: the build script reads the package version from it and the
+   app reports it in the tray tooltip and in **Settings...**.
+2. Commit, then tag and push:
+
+   ```powershell
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+   Pushing a `v*` tag runs `.github\workflows\release.yml`, which builds on
+   `windows-latest` and uploads the release. `ci.yml` runs the suite on every
+   push and pull request.
+
+`UPDATE_REPO_URL` in `version.py` is the repository installed copies poll for
+updates. It **must** match the repository the release is uploaded to, otherwise
+every install checks a repository that never receives a release and silently
+never updates. Change it when you fork.
+
+Release builds are not code-signed, so Windows SmartScreen warns on first run.
+
+## Attribution
+
+This tool is extracted from the Expedition reward price check in
+[PoENavi](https://github.com/buri34/poenavi) by Buri_Isono, which is MIT
+licensed (Copyright (c) 2026 Buri_Isono). The OCR helper, the row detection and
+preprocessing, the cross-frame confirmation rules and the overlay rendering
+come from that project; this repository adapts them for the English client and
+packages them as a standalone tool. See `LICENSE`.
+
+The Exalted Orb and Expedition Logbook icons under `assets/icons/` are Grinding
+Gear Games artwork, used under their terms for a non-commercial community tool
+to identify the in-game items they depict, and are **not** covered by the MIT
+license.
+
+Prices come from [poe.ninja](https://poe.ninja/). Item names come from the
+official Path of Exile Trade API. Path of Exile is a trademark of Grinding Gear
+Games; this project is not affiliated with them.
+
+Library and runtime licenses, including the LGPL-3.0 notices for Qt/PySide6 and
+pynput, are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

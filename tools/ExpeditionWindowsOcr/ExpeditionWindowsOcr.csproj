@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Windows.Media.Ocr is x64-only in practice and the packaged build must
+         not need a .NET runtime on the user's machine, so the helper is
+         published self-contained. "dotnet build" still produces the usual
+         framework-launched exe under bin/Release for development. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <!-- One plain exe plus its runtime files: single-file packing is left off
+         because Velopack's delta releases work better with loose files. -->
+    <PublishSingleFile>false</PublishSingleFile>
+  </PropertyGroup>
+</Project>

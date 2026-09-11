@@ -1,0 +1,49 @@
+MIT License
+
+Copyright (c) 2026 Buri_Isono
+Copyright (c) 2026 Logbook Lens contributors (derivative work)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+-------------------------------------------------------------------------------
+EXCLUDED ASSETS
+-------------------------------------------------------------------------------
+
+The MIT license above covers the source code of this project. It does NOT
+cover the following, which are not ours to license:
+
+1. Artwork. The image files under assets/icons/ (ExaltedOrb2.png and
+   ExpeditionLogbook5.png) are Path of Exile game artwork and remain the
+   property of Grinding Gear Games. They are included under Grinding Gear
+   Games' terms for non-commercial community tools, are used here only to
+   identify the in-game items they depict, and are excluded from the grant
+   above. Remove them if you redistribute this project under other terms.
+
+2. Third-party data services. Prices come from poe.ninja and item names come
+   from the official Path of Exile Trade API. Both are third-party services
+   governed by their own terms; this project neither owns nor relicenses their
+   data, and does not redistribute either service's content beyond the reward
+   name list in data/.
+
+Path of Exile is a trademark of Grinding Gear Games. This project is not
+affiliated with, endorsed by, or sponsored by Grinding Gear Games.
+
+The licenses of the libraries and runtimes this project depends on and
+redistributes are listed in THIRD-PARTY-NOTICES.md.

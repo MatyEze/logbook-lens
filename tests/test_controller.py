@@ -1,0 +1,323 @@
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from expedition_overlay import controller as controller_module
+from expedition_overlay.controller import (
+    RANDOM_CURRENCY_MESSAGES,
+    RewardIdentity,
+    RewardPriceRow,
+    ScanController,
+    ScanError,
+    build_reward_display_rows,
+    format_exalted_unit_price,
+    highlight_highest_price_rows,
+    priceable_reward_identities,
+    retry_unresolved_identities,
+    select_retry_resolution,
+    stable_reward_identities,
+)
+from expedition_overlay.matching import RANDOM_CURRENCY_REWARD_ID
+from expedition_overlay.ocr import PreparedOcrFrame, RowBand
+
+
+def _price(chaos: float):
+    return SimpleNamespace(chaos=chaos)
+
+
+def _frame(bands, images, *, width=100, height=100, panel_width=60):
+    return PreparedOcrFrame(
+        width, height, panel_width, tuple(bands), tuple(images), b"source-gray",
+    )
+
+
+# -- cross-frame agreement --------------------------------------------------
+
+
+def test_stable_identities_require_two_matching_frames():
+    first = RewardIdentity(10, 30, "Exalted Orb", "Exalted Orb")
+    shifted = RewardIdentity(11, 31, "Exalted Orb", "Exalted Orb")
+    other = RewardIdentity(10, 30, "Chaos Orb", "Chaos Orb")
+
+    assert stable_reward_identities([[first], [shifted], [other]]) == [shifted]
+
+
+def test_a_single_exact_read_is_enough_when_the_others_are_unresolved():
+    exact = RewardIdentity(10, 30, "Cyclonic Alloy", "Cyclonic Alloy", exact_match=True)
+    unresolved = RewardIdentity(11, 31, "", "")
+
+    assert stable_reward_identities([[exact], [unresolved], [unresolved]]) == [exact]
+
+
+def test_a_single_fuzzy_read_is_never_enough():
+    fuzzy = RewardIdentity(10, 30, "Cyclonic Alloy", "Cyclonic Alloy")
+    unresolved = RewardIdentity(11, 31, "", "")
+
+    assert stable_reward_identities([[fuzzy], [unresolved], [unresolved]]) == []
+
+
+def test_conflicting_exact_reads_are_rejected():
+    first = RewardIdentity(10, 30, "Cyclonic Alloy", "Cyclonic Alloy", exact_match=True)
+    second = RewardIdentity(11, 31, "Mystic Alloy", "Mystic Alloy", exact_match=True)
+    unresolved = RewardIdentity(12, 32, "", "")
+
+    assert stable_reward_identities([[first], [second], [unresolved]]) == []
+
+
+def test_one_exact_read_beats_a_conflicting_fuzzy_read():
+    exact = RewardIdentity(10, 30, "Katla's Gloom", "Katla's Gloom", exact_match=True)
+    fuzzy = RewardIdentity(11, 31, "Other Candidate", "Other Candidate")
+    unresolved = RewardIdentity(12, 32, "", "")
+
+    assert stable_reward_identities([[exact], [fuzzy], [unresolved]]) == [exact]
+
+
+def test_three_different_fuzzy_candidates_are_rejected():
+    frames = [
+        [RewardIdentity(10, 30, "Swift Alloy", "Swift Alloy")],
+        [RewardIdentity(11, 31, "Cyclonic Alloy", "Cyclonic Alloy")],
+        [RewardIdentity(12, 32, "Expansive Alloy", "Expansive Alloy")],
+    ]
+
+    assert stable_reward_identities(frames) == []
+
+
+# -- retry pass -------------------------------------------------------------
+
+
+def test_retry_resolution_prefers_one_exact_result_over_fuzzy_noise():
+    exact = ("Cyclonic Alloy", "Cyclonic Alloy", True)
+    fuzzy = ("Swift Alloy", "Swift Alloy", False)
+
+    assert select_retry_resolution([fuzzy, exact]) == exact
+    assert select_retry_resolution([fuzzy, fuzzy]) == fuzzy
+    assert select_retry_resolution([
+        fuzzy, ("Cyclonic Alloy", "Cyclonic Alloy", False),
+    ]) is None
+    assert select_retry_resolution([None, None]) is None
+
+
+def test_retry_only_sends_unresolved_rows_and_recovers_them():
+    prepared = [_frame((RowBand(10, 30), RowBand(40, 60)), (b"row-1", b"row-2"))]
+    frames = [[
+        RewardIdentity(10, 30, "Exalted Orb", "Exalted Orb", True),
+        RewardIdentity(40, 60, "", ""),
+    ]]
+    ocr = Mock()
+    ocr.recognize.return_value = ["1x Cyclonic Alloy", "1x Cyclonic Alloy"]
+    resolver = Mock()
+    resolver.resolve.side_effect = [
+        ("Cyclonic Alloy", "Cyclonic Alloy", False),
+        ("Cyclonic Alloy", "Cyclonic Alloy", False),
+    ]
+    prepare_retries = Mock(return_value={1: (b"adaptive", b"larger")})
+
+    recovered, attempted, raw = retry_unresolved_identities(
+        prepared, frames, ocr, resolver, prepare_retries,
+    )
+
+    prepare_retries.assert_called_once_with(prepared[0], [1])
+    ocr.recognize.assert_called_once_with([b"adaptive", b"larger"])
+    assert (recovered, attempted) == (1, 1)
+    assert raw == ["1x Cyclonic Alloy", "1x Cyclonic Alloy"]
+    assert frames[0][0].price_name == "Exalted Orb"
+    assert frames[0][1].price_name == "Cyclonic Alloy"
+
+
+def test_retry_skips_a_row_that_is_already_stable():
+    prepared = [_frame((RowBand(10, 30),), (b"row",)) for _ in range(3)]
+    frames = [
+        [RewardIdentity(10, 30, "Cyclonic Alloy", "Cyclonic Alloy", True)],
+        [RewardIdentity(10, 30, "", "")],
+        [RewardIdentity(10, 30, "", "")],
+    ]
+    ocr = Mock()
+    prepare_retries = Mock()
+
+    assert retry_unresolved_identities(
+        prepared, frames, ocr, Mock(), prepare_retries,
+    ) == (0, 0, [])
+    prepare_retries.assert_not_called()
+    ocr.recognize.assert_not_called()
+
+
+# -- display rows -----------------------------------------------------------
+
+
+def test_unit_price_formatting_scales_precision_with_magnitude():
+    assert format_exalted_unit_price(0.004) == "<0.01 ex/ea"
+    assert format_exalted_unit_price(0.85) == "0.85 ex/ea"
+    assert format_exalted_unit_price(5.25) == "5.2 ex/ea"
+    assert format_exalted_unit_price(12.4) == "12 ex/ea"
+
+
+def test_only_the_highest_priced_rows_are_highlighted():
+    rows = highlight_highest_price_rows([
+        RewardPriceRow(10, 20, "2.5", 2.5),
+        RewardPriceRow(30, 40, "8.2", 8.2),
+        RewardPriceRow(50, 60, "8.2", 8.2),
+    ])
+
+    assert [row.highlighted for row in rows] == [False, True, True]
+
+
+def test_display_rows_scale_into_client_coordinates_and_drop_unpriced_rewards():
+    rows = build_reward_display_rows(
+        [
+            RewardIdentity(10, 30, "Exalted Orb", "Exalted Orb", True),
+            RewardIdentity(40, 60, "Chaos Orb", "Chaos Orb", True),
+        ],
+        {"Exalted Orb": _price(100)},
+        20,
+        vertical_offset=5,
+        vertical_scale=2,
+    )
+
+    assert rows == [RewardPriceRow(25, 65, "5 ex/ea", 5, highlighted=True)]
+
+
+def test_random_currency_is_never_priced_highlighted_or_given_an_icon():
+    special = RewardIdentity(10, 30, "Random Currency", RANDOM_CURRENCY_REWARD_ID, True)
+    priced = RewardIdentity(40, 60, "Exalted Orb", "Exalted Orb", True)
+
+    assert priceable_reward_identities([special, priced]) == [priced]
+    with patch.object(
+        controller_module.random, "choice", return_value=RANDOM_CURRENCY_MESSAGES[0],
+    ) as choose:
+        rows = build_reward_display_rows(
+            [special, priced], {"Exalted Orb": _price(100)}, 20,
+            vertical_offset=5, vertical_scale=2,
+        )
+
+    choose.assert_called_once_with(RANDOM_CURRENCY_MESSAGES)
+    assert rows == [
+        RewardPriceRow(
+            25, 65, RANDOM_CURRENCY_MESSAGES[0], None,
+            highlighted=False, show_currency_icon=False,
+        ),
+        RewardPriceRow(85, 125, "5 ex/ea", 5, highlighted=True),
+    ]
+
+
+def test_random_currency_is_shown_without_any_price_data():
+    special_rows = [
+        RewardIdentity(10, 30, "Random Currency", RANDOM_CURRENCY_REWARD_ID, True),
+        RewardIdentity(40, 60, "Random Currency", RANDOM_CURRENCY_REWARD_ID, True),
+    ]
+
+    rows = build_reward_display_rows(
+        special_rows, {}, None, vertical_offset=0, vertical_scale=1,
+    )
+
+    assert len(rows) == 2
+    assert all(row.unit_price is None for row in rows)
+    assert all(not row.highlighted for row in rows)
+    assert all(not row.show_currency_icon for row in rows)
+    assert len({row.text for row in rows}) == 1
+
+
+# -- scan orchestration -----------------------------------------------------
+
+
+class _StubPrices:
+    def __init__(self, prices=None, exalted_chaos=20.0):
+        self.prices = prices or {}
+        self.exalted_chaos = exalted_chaos
+        self.prefetched = 0
+
+    def lookup_rewards(self, names, _league):
+        return {name: self.prices[name] for name in names if name in self.prices}
+
+    def exalted_chaos_rate(self, _league):
+        return self.exalted_chaos
+
+    def prefetch(self, _league):
+        self.prefetched += 1
+        return 5
+
+
+def _controller(resolutions, prices=None, *, exalted_chaos=20.0):
+    ocr = Mock()
+    ocr.recognize.return_value = ["1x Exalted Orb"] * 3
+    resolver = Mock()
+    resolver.resolve.side_effect = resolutions
+    return ScanController(
+        ocr,
+        resolver,
+        _StubPrices(prices, exalted_chaos),
+        lambda: "Test League",
+        Mock(return_value={}),
+    ), ocr
+
+
+def _three_frames():
+    return [_frame((RowBand(10, 30),), (b"row",)) for _ in range(3)]
+
+
+def test_scan_prices_a_reward_confirmed_across_frames():
+    controller, _ocr = _controller(
+        [("Exalted Orb", "Exalted Orb", True)] * 3,
+        {"Exalted Orb": _price(100)},
+    )
+
+    result = controller.scan(
+        _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+    )
+
+    assert result.rows == (RewardPriceRow(10, 30, "5 ex/ea", 5, highlighted=True),)
+    assert result.stable_count == 1
+    assert result.panel_right == 200
+    assert result.capture_panel_width == 60
+    assert result.bands == (RowBand(10, 30),)
+
+
+def test_scan_refuses_to_show_anything_when_no_name_is_safe():
+    controller, _ocr = _controller([None] * 3)
+
+    with pytest.raises(ScanError, match="identified safely"):
+        controller.scan(
+            _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+        )
+
+
+def test_scan_reports_a_missing_conversion_rate():
+    controller, _ocr = _controller(
+        [("Exalted Orb", "Exalted Orb", True)] * 3,
+        {"Exalted Orb": _price(100)},
+        exalted_chaos=None,
+    )
+
+    with pytest.raises(ScanError, match="Exalted Orb conversion rate"):
+        controller.scan(
+            _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+        )
+
+
+def test_scan_reports_an_identified_reward_that_has_no_listing():
+    controller, _ocr = _controller([("Exalted Orb", "Exalted Orb", True)] * 3)
+
+    with pytest.raises(ScanError, match="no price"):
+        controller.scan(
+            _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+        )
+
+
+def test_scan_reports_an_empty_region_before_touching_the_ocr_helper():
+    controller, ocr = _controller([])
+
+    with pytest.raises(ScanError, match="No reward cards"):
+        controller.scan(
+            [_frame((), ())], vertical_offset=0, vertical_scale=1, panel_right=200,
+        )
+    ocr.start.assert_not_called()
+
+
+def test_prefetch_swallows_a_price_service_failure():
+    prices = Mock()
+    prices.prefetch.side_effect = TimeoutError("poe.ninja is down")
+    controller = ScanController(
+        Mock(), Mock(), prices, lambda: "Test League", Mock(),
+    )
+
+    assert controller.prefetch_prices() == 0

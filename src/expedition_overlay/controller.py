@@ -1,0 +1,401 @@
+"""Scan orchestration: OCR rows to priced overlay rows.
+
+The controller owns the safety rules that decide whether a reward row may be
+shown at all.  It is deliberately free of Qt imports: it consumes already
+prepared frames and returns plain data, so the whole decision pipeline can be
+tested without a screen, a game client or an event loop.
+"""
+
+from __future__ import annotations
+
+import random
+from collections import Counter
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Callable, Sequence
+
+from .matching import RANDOM_CURRENCY_REWARD_ID, SafeRewardNameResolver, normalize_text
+from .pricing import ExpeditionPriceService, RewardPrice
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only, keeps Qt out of import
+    from .ocr import PreparedOcrFrame, RowBand, WindowsOcrServer
+
+#: Shown instead of a price when the panel offers an unidentified currency.
+RANDOM_CURRENCY_MESSAGES: tuple[str, ...] = (
+    "Random currency: no listing",
+    "Value depends on the roll",
+    "Unknown until it drops",
+    "Not priced by poe.ninja",
+    "Anything from the currency pool",
+)
+
+
+class ScanError(RuntimeError):
+    """A scan that stopped with an actionable reason for the user."""
+
+    def __init__(self, message: str, steps: Sequence[str] = ()):
+        super().__init__(message)
+        self.steps = tuple(steps)
+
+
+@dataclass(frozen=True)
+class RewardIdentity:
+    """One detected reward row, resolved to a name or left blank if unsafe."""
+
+    top: int
+    bottom: int
+    display_name: str
+    price_name: str
+    exact_match: bool = False
+
+
+@dataclass(frozen=True)
+class RewardPriceRow:
+    """One overlay line, positioned in client coordinates."""
+
+    top: int
+    bottom: int
+    text: str
+    unit_price: float | None
+    highlighted: bool = False
+    show_currency_icon: bool = True
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """Everything the overlay and the visibility monitor need after a scan."""
+
+    rows: tuple[RewardPriceRow, ...]
+    stable_count: int
+    source_width: int
+    source_height: int
+    panel_right: int
+    capture_panel_width: int
+    bands: tuple["RowBand", ...]
+    steps: tuple[str, ...] = ()
+
+
+def stable_reward_identities(
+    frames: list[list[RewardIdentity]], *, required_votes: int = 2,
+) -> list[RewardIdentity]:
+    """Keep only row identities that agree across the captured frames.
+
+    A single fuzzy read is never enough; a single *exact* read is, as long as
+    no other frame read that row as something else.
+    """
+    if not frames:
+        return []
+    max_rows = max((len(frame) for frame in frames), default=0)
+    stable: list[RewardIdentity] = []
+    for index in range(max_rows):
+        rows = [frame[index] for frame in frames if index < len(frame)]
+        named_rows = [row for row in rows if row.price_name]
+        votes = Counter(row.price_name for row in named_rows)
+        if not votes:
+            continue
+        name, count = votes.most_common(1)[0]
+        if count >= required_votes:
+            agreeing = [row for row in named_rows if row.price_name == name]
+        else:
+            exact_rows = [row for row in named_rows if row.exact_match]
+            exact_names = {row.price_name for row in exact_rows}
+            if len(exact_names) != 1:
+                continue
+            exact_name = exact_names.pop()
+            agreeing = [row for row in exact_rows if row.price_name == exact_name]
+        agreeing.sort(key=lambda row: (row.top, row.bottom))
+        stable.append(agreeing[len(agreeing) // 2])
+    return stable
+
+
+def select_retry_resolution(
+    resolved: Sequence[tuple[str, str, bool] | None],
+) -> tuple[str, str, bool] | None:
+    """Select one safe identity from alternate views of the same source row."""
+    valid = [value for value in resolved if value is not None]
+    if not valid:
+        return None
+    exact = [value for value in valid if value[2]]
+    if len({value[1] for value in exact}) > 1:
+        return None
+    if exact:
+        return exact[0]
+    return valid[0] if len({value[1] for value in valid}) == 1 else None
+
+
+def retry_unresolved_identities(
+    prepared: Sequence["PreparedOcrFrame"],
+    frames: list[list[RewardIdentity]],
+    ocr: "WindowsOcrServer",
+    resolver: SafeRewardNameResolver,
+    prepare_retries: Callable[
+        ["PreparedOcrFrame", Sequence[int]], dict[int, tuple[bytes, ...]]
+    ],
+) -> tuple[int, int, list[str]]:
+    """Re-run only unresolved rows with alternate preprocessing variants."""
+    requests: list[bytes] = []
+    groups: list[tuple[int, int, int]] = []
+    max_rows = max((len(frame) for frame in frames), default=0)
+    already_stable = {
+        row_index
+        for row_index in range(max_rows)
+        if stable_reward_identities([
+            [frame[row_index]] if row_index < len(frame) else []
+            for frame in frames
+        ])
+    }
+    for frame_index, (prepared_frame, frame) in enumerate(zip(prepared, frames)):
+        unresolved = [
+            row_index
+            for row_index, row in enumerate(frame)
+            if not row.price_name and row_index not in already_stable
+        ]
+        if not unresolved:
+            continue
+        for row_index, images in prepare_retries(prepared_frame, unresolved).items():
+            groups.append((frame_index, row_index, len(images)))
+            requests.extend(images)
+    if not requests:
+        return 0, 0, []
+
+    raw_texts = ocr.recognize(requests)
+    recovered = 0
+    offset = 0
+    for frame_index, row_index, image_count in groups:
+        raw_group = raw_texts[offset : offset + image_count]
+        offset += image_count
+        selected = select_retry_resolution([
+            resolver.resolve(raw_text) for raw_text in raw_group
+        ])
+        if selected is None:
+            continue
+        display_name, price_name, exact_match = selected
+        row = frames[frame_index][row_index]
+        frames[frame_index][row_index] = RewardIdentity(
+            row.top, row.bottom, display_name, price_name, exact_match,
+        )
+        recovered += 1
+    return recovered, len(groups), raw_texts
+
+
+def format_exalted_unit_price(value: float) -> str:
+    """Format a per-unit price with a precision that suits its magnitude."""
+    if value < 0.01:
+        amount = "<0.01"
+    elif value < 1:
+        amount = f"{value:.2f}".rstrip("0").rstrip(".")
+    elif value < 10:
+        amount = f"{value:.1f}".rstrip("0").rstrip(".")
+    else:
+        amount = f"{value:.0f}"
+    return f"{amount} ex/ea"
+
+
+def highlight_highest_price_rows(rows: list[RewardPriceRow]) -> list[RewardPriceRow]:
+    """Mark every row that ties for the highest unit price."""
+    if not rows:
+        return []
+    numeric_prices = [row.unit_price for row in rows if row.unit_price is not None]
+    if not numeric_prices:
+        return [replace(row, highlighted=False) for row in rows]
+    highest_price = max(numeric_prices)
+    return [
+        replace(
+            row,
+            highlighted=(
+                row.unit_price is not None and row.unit_price == highest_price
+            ),
+        )
+        for row in rows
+    ]
+
+
+def priceable_reward_identities(
+    rows: Sequence[RewardIdentity],
+) -> list[RewardIdentity]:
+    return [row for row in rows if row.price_name != RANDOM_CURRENCY_REWARD_ID]
+
+
+def build_reward_display_rows(
+    rows: Sequence[RewardIdentity],
+    prices: dict[str, RewardPrice],
+    exalted_chaos: float | None,
+    *,
+    vertical_offset: int,
+    vertical_scale: float,
+) -> list[RewardPriceRow]:
+    """Convert priced identities into overlay rows in client coordinates."""
+    special_message = (
+        random.choice(RANDOM_CURRENCY_MESSAGES)
+        if any(row.price_name == RANDOM_CURRENCY_REWARD_ID for row in rows)
+        else ""
+    )
+    display_rows: list[RewardPriceRow] = []
+    for row in rows:
+        top = round(vertical_offset + row.top * vertical_scale)
+        bottom = round(vertical_offset + row.bottom * vertical_scale)
+        if row.price_name == RANDOM_CURRENCY_REWARD_ID:
+            display_rows.append(RewardPriceRow(
+                top, bottom, special_message, None, show_currency_icon=False,
+            ))
+            continue
+        price = prices.get(row.price_name)
+        if price is None or price.chaos <= 0 or not exalted_chaos:
+            continue
+        value = price.chaos / exalted_chaos
+        display_rows.append(RewardPriceRow(
+            top, bottom, format_exalted_unit_price(value), value,
+        ))
+    return sorted(highlight_highest_price_rows(display_rows), key=lambda row: row.top)
+
+
+class ScanController:
+    """Turn prepared capture frames into priced overlay rows."""
+
+    def __init__(
+        self,
+        ocr: "WindowsOcrServer",
+        resolver: SafeRewardNameResolver,
+        prices: ExpeditionPriceService,
+        league_getter: Callable[[], str],
+        prepare_retries: Callable[
+            ["PreparedOcrFrame", Sequence[int]], dict[int, tuple[bytes, ...]]
+        ],
+    ):
+        self._ocr = ocr
+        self._resolver = resolver
+        self._prices = prices
+        self._league_getter = league_getter
+        self._prepare_retries = prepare_retries
+
+    def prefetch_prices(self) -> int:
+        """Warm the price cache; failures are silent because the scan retries."""
+        try:
+            return self._prices.prefetch(self._league_getter())
+        except Exception:  # noqa: BLE001 - on-demand lookup remains available
+            return 0
+
+    def scan(
+        self,
+        prepared: Sequence["PreparedOcrFrame"],
+        *,
+        vertical_offset: int,
+        vertical_scale: float,
+        panel_right: int,
+    ) -> ScanResult:
+        """Run the full pipeline and raise :class:`ScanError` if nothing is safe."""
+        if not prepared:
+            raise ScanError("No frames were captured.")
+        steps: list[str] = [
+            "Rows detected: "
+            + "/".join(str(len(frame.images)) for frame in prepared)
+        ]
+
+        crops = [crop for frame in prepared for crop in frame.images]
+        if not crops:
+            raise ScanError(
+                "No reward cards were found in the selected region. "
+                "Check the region under Set region.",
+                steps,
+            )
+        self._ocr.start()
+        raw_texts = self._ocr.recognize(crops)
+        steps.append(
+            f"OCR returned text for {sum(bool(t.strip()) for t in raw_texts)}"
+            f"/{len(crops)} rows"
+        )
+
+        frames = self._resolve_frames(prepared, raw_texts)
+        recovered, attempted, retry_texts = retry_unresolved_identities(
+            prepared, frames, self._ocr, self._resolver, self._prepare_retries,
+        )
+        if attempted:
+            steps.append(f"Retry pass recovered {recovered}/{attempted} rows")
+
+        stable = [row for row in stable_reward_identities(frames) if row.price_name]
+        steps.append(f"Names confirmed across frames: {len(stable)}")
+        if not stable:
+            samples = list(dict.fromkeys(
+                normalize_text(text)
+                for text in (*raw_texts, *retry_texts)
+                if text.strip()
+            ))[:5]
+            if samples:
+                steps.append("OCR samples: " + " / ".join(samples))
+            raise ScanError("No reward name could be identified safely.", steps)
+
+        rows = self._price_rows(
+            stable,
+            steps,
+            vertical_offset=vertical_offset,
+            vertical_scale=vertical_scale,
+        )
+        first = prepared[0]
+        return ScanResult(
+            rows=tuple(rows),
+            stable_count=len(stable),
+            source_width=first.width,
+            source_height=first.height,
+            panel_right=panel_right,
+            capture_panel_width=first.panel_width,
+            bands=tuple(first.bands),
+            steps=tuple(steps),
+        )
+
+    def _resolve_frames(
+        self, prepared: Sequence["PreparedOcrFrame"], raw_texts: Sequence[str],
+    ) -> list[list[RewardIdentity]]:
+        frames: list[list[RewardIdentity]] = []
+        offset = 0
+        for prepared_frame in prepared:
+            frame: list[RewardIdentity] = []
+            texts = raw_texts[offset : offset + len(prepared_frame.images)]
+            for band, raw in zip(prepared_frame.bands, texts):
+                resolved = self._resolver.resolve(raw)
+                if resolved is None:
+                    frame.append(RewardIdentity(band.top, band.bottom, "", ""))
+                    continue
+                display_name, price_name, exact_match = resolved
+                frame.append(RewardIdentity(
+                    band.top, band.bottom, display_name, price_name, exact_match,
+                ))
+            frames.append(frame)
+            offset += len(prepared_frame.images)
+        return frames
+
+    def _price_rows(
+        self,
+        stable: list[RewardIdentity],
+        steps: list[str],
+        *,
+        vertical_offset: int,
+        vertical_scale: float,
+    ) -> list[RewardPriceRow]:
+        league = self._league_getter()
+        priceable = priceable_reward_identities(stable)
+        prices: dict[str, RewardPrice] = {}
+        exalted_chaos: float | None = None
+        if priceable:
+            prices = self._prices.lookup_rewards(
+                tuple(row.price_name for row in priceable), league,
+            )
+            exalted_chaos = self._prices.exalted_chaos_rate(league)
+            if not exalted_chaos:
+                raise ScanError(
+                    "Could not read the Exalted Orb conversion rate from poe.ninja.",
+                    steps,
+                )
+        priced_count = sum(
+            row.price_name in prices and prices[row.price_name].chaos > 0
+            for row in priceable
+        )
+        steps.append(f"Priced {priced_count}/{len(priceable)} rewards ({league})")
+
+        rows = build_reward_display_rows(
+            stable, prices, exalted_chaos,
+            vertical_offset=vertical_offset, vertical_scale=vertical_scale,
+        )
+        if not rows:
+            raise ScanError(
+                "poe.ninja has no price for any identified reward.", steps,
+            )
+        return rows

@@ -1,0 +1,4 @@
+# Tooling for tests and release packaging; not needed to run the app.
+-r requirements.txt
+pytest==9.1.1
+pyinstaller==6.22.2
