@@ -8,7 +8,7 @@ a shipped release nobody is allowed to redistribute.
 
 from pathlib import Path
 
-from expedition_overlay.version import APP_ID, APP_NAME, UPDATE_REPO_URL
+from expedition_overlay.version import APP_ID, APP_NAME, UPDATE_REPO_URL, __version__
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SPEC = (PROJECT_ROOT / "expedition_overlay.spec").read_text(encoding="utf-8")
@@ -110,3 +110,19 @@ def test_the_readme_says_the_icons_are_not_mit():
     assert "are **not** covered by the MIT license" in attribution
     assert "`assets/icons/`" in attribution, "the reader must know which files"
     assert "THIRD-PARTY-NOTICES.md" in attribution
+
+
+def test_the_current_version_has_release_notes():
+    """Cutting a version without a changelog entry must fail before the build.
+
+    The release body users read on GitHub comes from this section, so a bump
+    that forgets it would ship a release whose only text is the tag's commit.
+    """
+    changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    heading = f"## {__version__}"
+    assert any(
+        line == heading or line.startswith(heading + " ")
+        for line in changelog.splitlines()
+    ), f"CHANGELOG.md has no '{heading}' section"
+    assert "Read-ReleaseNotes $version" in BUILD_SCRIPT
+    assert "--releaseNotes $notesFile" in BUILD_SCRIPT

@@ -61,6 +61,48 @@ try {
     $appId = Read-VersionConstant 'APP_ID'
     $appTitle = Read-VersionConstant 'APP_NAME'
 
+    # CHANGELOG.md holds one "## <version> ..." section per release. That
+    # section becomes the release notes Velopack embeds in the package and
+    # publishes as the GitHub release body, so a version nobody wrote notes
+    # for stops here, before any of the slow steps run.
+    function Read-ReleaseNotes {
+        param([string] $Version)
+
+        $changelog = Join-Path $projectRoot 'CHANGELOG.md'
+        $lines = Get-Content -Path $changelog -Encoding UTF8
+        $start = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match "^## $([regex]::Escape($Version))(\s|$)") {
+                $start = $i + 1
+                break
+            }
+        }
+        if ($start -lt 0) {
+            throw "CHANGELOG.md has no '## $Version' section. Write the release notes first."
+        }
+        $end = $lines.Count
+        for ($i = $start; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^## ') {
+                $end = $i
+                break
+            }
+        }
+        $notes = ($lines[$start..($end - 1)] -join "`n").Trim()
+        if ([string]::IsNullOrWhiteSpace($notes)) {
+            throw "The '## $Version' section of CHANGELOG.md is empty."
+        }
+        return $notes
+    }
+
+    $releaseNotes = Read-ReleaseNotes $version
+    $buildDir = Join-Path $projectRoot 'build'
+    New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+    $notesFile = Join-Path $buildDir 'release-notes.md'
+    # Velopack reads the file as UTF-8; a BOM would show up in the notes.
+    [System.IO.File]::WriteAllText(
+        $notesFile, $releaseNotes + "`n", (New-Object System.Text.UTF8Encoding $false)
+    )
+
     # A development machine builds from .venv; a CI runner has the interpreter
     # on PATH instead, so the venv is preferred but not required.
     $python = $Python
@@ -118,7 +160,7 @@ try {
 
     Invoke-Step 'Packing the Velopack release' {
         vpk pack -u $appId -v $version -p $bundle -e "$appId.exe" `
-            -o Releases --packTitle $appTitle @iconArgs
+            -o Releases --packTitle $appTitle --releaseNotes $notesFile @iconArgs
     }
 
     if ($Upload) {

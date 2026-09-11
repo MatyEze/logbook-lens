@@ -235,7 +235,12 @@ Add `-SkipTests` to skip the suite and `-Upload` to publish to GitHub Releases
 1. Bump `__version__` in `src\expedition_overlay\version.py`. It is the single
    source of truth: the build script reads the package version from it and the
    app reports it in the tray tooltip and in **Settings...**.
-2. Commit, then tag and push:
+2. Add a `## <version> - <date>` section to `CHANGELOG.md`. The build script
+   extracts it and passes it to Velopack, which publishes it as the GitHub
+   release body, so a version without a section fails the build before it
+   starts. Write it for the person reading the release page, not for the
+   commit log.
+3. Commit, then tag and push:
 
    ```powershell
    git tag v0.2.0
