@@ -5,7 +5,13 @@ import pytest
 
 from expedition_overlay import controller as controller_module
 from expedition_overlay.controller import (
+    NO_PRICE_ROW_TEXT,
     RANDOM_CURRENCY_MESSAGES,
+    ROW_STATUS_MESSAGE,
+    ROW_STATUS_NO_PRICE,
+    ROW_STATUS_PRICED,
+    ROW_STATUS_UNRECOGNIZED,
+    UNRECOGNIZED_ROW_TEXT,
     RewardIdentity,
     RewardPriceRow,
     ScanController,
@@ -17,6 +23,7 @@ from expedition_overlay.controller import (
     retry_unresolved_identities,
     select_retry_resolution,
     stable_reward_identities,
+    unrecognized_display_rows,
 )
 from expedition_overlay.matching import RANDOM_CURRENCY_REWARD_ID
 from expedition_overlay.ocr import PreparedOcrFrame, RowBand
@@ -162,7 +169,7 @@ def test_only_the_highest_priced_rows_are_highlighted():
     assert [row.highlighted for row in rows] == [False, True, True]
 
 
-def test_display_rows_scale_into_client_coordinates_and_drop_unpriced_rewards():
+def test_display_rows_scale_into_client_coordinates_and_name_the_unpriced():
     rows = build_reward_display_rows(
         [
             RewardIdentity(10, 30, "Exalted Orb", "Exalted Orb", True),
@@ -174,7 +181,39 @@ def test_display_rows_scale_into_client_coordinates_and_drop_unpriced_rewards():
         vertical_scale=2,
     )
 
-    assert rows == [RewardPriceRow(25, 65, "5 ex/ea", 5, highlighted=True)]
+    assert rows == [
+        RewardPriceRow(25, 65, "5 ex/ea", 5, highlighted=True),
+        RewardPriceRow(
+            85, 125, NO_PRICE_ROW_TEXT, None,
+            show_currency_icon=False, status=ROW_STATUS_NO_PRICE,
+        ),
+    ], "a confirmed reward poe.ninja does not list says so instead of vanishing"
+
+
+def test_rows_without_a_price_never_win_the_highlight():
+    rows = highlight_highest_price_rows([
+        RewardPriceRow(10, 20, "2.5", 2.5),
+        RewardPriceRow(
+            30, 40, NO_PRICE_ROW_TEXT, None, status=ROW_STATUS_NO_PRICE,
+        ),
+        RewardPriceRow(
+            50, 60, UNRECOGNIZED_ROW_TEXT, None, status=ROW_STATUS_UNRECOGNIZED,
+        ),
+    ])
+
+    assert [row.highlighted for row in rows] == [True, False, False]
+
+
+def test_only_bands_the_first_frame_saw_can_be_marked_unrecognized():
+    rows = unrecognized_display_rows(
+        (RowBand(0, 10), RowBand(20, 30)), {0},
+        vertical_offset=5, vertical_scale=2,
+    )
+
+    assert rows == [RewardPriceRow(
+        45, 65, UNRECOGNIZED_ROW_TEXT, None,
+        show_currency_icon=False, status=ROW_STATUS_UNRECOGNIZED,
+    )]
 
 
 def test_random_currency_is_never_priced_highlighted_or_given_an_icon():
@@ -194,7 +233,7 @@ def test_random_currency_is_never_priced_highlighted_or_given_an_icon():
     assert rows == [
         RewardPriceRow(
             25, 65, RANDOM_CURRENCY_MESSAGES[0], None,
-            highlighted=False, show_currency_icon=False,
+            highlighted=False, show_currency_icon=False, status=ROW_STATUS_MESSAGE,
         ),
         RewardPriceRow(85, 125, "5 ex/ea", 5, highlighted=True),
     ]
@@ -294,13 +333,52 @@ def test_scan_reports_a_missing_conversion_rate():
         )
 
 
-def test_scan_reports_an_identified_reward_that_has_no_listing():
+def test_scan_shows_an_identified_reward_that_has_no_listing():
     controller, _ocr = _controller([("Exalted Orb", "Exalted Orb", True)] * 3)
 
-    with pytest.raises(ScanError, match="no price"):
-        controller.scan(
-            _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
-        )
+    result = controller.scan(
+        _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+    )
+
+    assert result.rows == (
+        RewardPriceRow(
+            10, 30, NO_PRICE_ROW_TEXT, None,
+            show_currency_icon=False, status=ROW_STATUS_NO_PRICE,
+        ),
+    ), "a missing listing is a row with a reason on it, not a failed scan"
+    assert result.stable_count == 1
+
+
+def test_scan_marks_the_row_it_could_not_name_and_the_one_with_no_listing():
+    resolutions = []
+    for _ in range(3):
+        resolutions.extend([
+            ("Exalted Orb", "Exalted Orb", True),
+            None,
+            ("Chaos Orb", "Chaos Orb", True),
+        ])
+    controller, ocr = _controller(resolutions, {"Exalted Orb": _price(100)})
+    ocr.recognize.return_value = ["card"] * 9
+    bands = (RowBand(10, 30), RowBand(40, 60), RowBand(70, 90))
+    frames = [_frame(bands, (b"a", b"b", b"c")) for _ in range(3)]
+
+    result = controller.scan(
+        frames, vertical_offset=0, vertical_scale=1, panel_right=200,
+    )
+
+    assert result.rows == (
+        RewardPriceRow(10, 30, "5 ex/ea", 5, highlighted=True),
+        RewardPriceRow(
+            40, 60, UNRECOGNIZED_ROW_TEXT, None,
+            show_currency_icon=False, status=ROW_STATUS_UNRECOGNIZED,
+        ),
+        RewardPriceRow(
+            70, 90, NO_PRICE_ROW_TEXT, None,
+            show_currency_icon=False, status=ROW_STATUS_NO_PRICE,
+        ),
+    ), "every detected card is accounted for, in the order it appears"
+    assert result.stable_count == 2
+    assert [row.status for row in result.rows].count(ROW_STATUS_PRICED) == 1
 
 
 def test_scan_reports_an_empty_region_before_touching_the_ocr_helper():

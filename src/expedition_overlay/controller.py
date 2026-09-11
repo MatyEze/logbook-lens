@@ -11,13 +11,25 @@ from __future__ import annotations
 import random
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Literal, Sequence
 
 from .matching import RANDOM_CURRENCY_REWARD_ID, SafeRewardNameResolver, normalize_text
 from .pricing import ExpeditionPriceService, RewardPrice
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, keeps Qt out of import
     from .ocr import PreparedOcrFrame, RowBand, WindowsOcrServer
+
+#: What became of one detected row, so the overlay can say why it has no price.
+ROW_STATUS_PRICED = "priced"
+ROW_STATUS_MESSAGE = "message"
+ROW_STATUS_UNRECOGNIZED = "unrecognized"
+ROW_STATUS_NO_PRICE = "no_price"
+RowStatus = Literal["priced", "message", "unrecognized", "no_price"]
+#: The two statuses that mean "this row was seen and still has no price".
+MARKER_ROW_STATUSES = (ROW_STATUS_UNRECOGNIZED, ROW_STATUS_NO_PRICE)
+
+UNRECOGNIZED_ROW_TEXT = "Unrecognized"
+NO_PRICE_ROW_TEXT = "No poe.ninja price"
 
 #: Shown instead of a price when the panel offers an unidentified currency.
 RANDOM_CURRENCY_MESSAGES: tuple[str, ...] = (
@@ -58,6 +70,8 @@ class RewardPriceRow:
     unit_price: float | None
     highlighted: bool = False
     show_currency_icon: bool = True
+    #: A priced row by default, so every existing constructor keeps its meaning.
+    status: RowStatus = ROW_STATUS_PRICED
 
 
 @dataclass(frozen=True)
@@ -77,15 +91,26 @@ class ScanResult:
 def stable_reward_identities(
     frames: list[list[RewardIdentity]], *, required_votes: int = 2,
 ) -> list[RewardIdentity]:
-    """Keep only row identities that agree across the captured frames.
+    """Keep only row identities that agree across the captured frames."""
+    return list(stable_identities_by_index(
+        frames, required_votes=required_votes,
+    ).values())
+
+
+def stable_identities_by_index(
+    frames: list[list[RewardIdentity]], *, required_votes: int = 2,
+) -> dict[int, RewardIdentity]:
+    """Resolve every row index to the identity the frames agree on, if any.
 
     A single fuzzy read is never enough; a single *exact* read is, as long as
-    no other frame read that row as something else.
+    no other frame read that row as something else. The row index is kept
+    because a row that never agreed still has to be marked on screen, and its
+    position comes from the band at the same index.
     """
     if not frames:
-        return []
+        return {}
     max_rows = max((len(frame) for frame in frames), default=0)
-    stable: list[RewardIdentity] = []
+    stable: dict[int, RewardIdentity] = {}
     for index in range(max_rows):
         rows = [frame[index] for frame in frames if index < len(frame)]
         named_rows = [row for row in rows if row.price_name]
@@ -103,7 +128,7 @@ def stable_reward_identities(
             exact_name = exact_names.pop()
             agreeing = [row for row in exact_rows if row.price_name == exact_name]
         agreeing.sort(key=lambda row: (row.top, row.bottom))
-        stable.append(agreeing[len(agreeing) // 2])
+        stable[index] = agreeing[len(agreeing) // 2]
     return stable
 
 
@@ -194,7 +219,11 @@ def highlight_highest_price_rows(rows: list[RewardPriceRow]) -> list[RewardPrice
     """Mark every row that ties for the highest unit price."""
     if not rows:
         return []
-    numeric_prices = [row.unit_price for row in rows if row.unit_price is not None]
+    numeric_prices = [
+        row.unit_price
+        for row in rows
+        if row.unit_price is not None and row.status == ROW_STATUS_PRICED
+    ]
     if not numeric_prices:
         return [replace(row, highlighted=False) for row in rows]
     highest_price = max(numeric_prices)
@@ -202,7 +231,9 @@ def highlight_highest_price_rows(rows: list[RewardPriceRow]) -> list[RewardPrice
         replace(
             row,
             highlighted=(
-                row.unit_price is not None and row.unit_price == highest_price
+                row.status == ROW_STATUS_PRICED
+                and row.unit_price is not None
+                and row.unit_price == highest_price
             ),
         )
         for row in rows
@@ -235,17 +266,51 @@ def build_reward_display_rows(
         bottom = round(vertical_offset + row.bottom * vertical_scale)
         if row.price_name == RANDOM_CURRENCY_REWARD_ID:
             display_rows.append(RewardPriceRow(
-                top, bottom, special_message, None, show_currency_icon=False,
+                top, bottom, special_message, None,
+                show_currency_icon=False, status=ROW_STATUS_MESSAGE,
             ))
             continue
         price = prices.get(row.price_name)
         if price is None or price.chaos <= 0 or not exalted_chaos:
+            # The name was confirmed, so silence would look like a row that
+            # was never read. Say that poe.ninja is the one with nothing.
+            display_rows.append(RewardPriceRow(
+                top, bottom, NO_PRICE_ROW_TEXT, None,
+                show_currency_icon=False, status=ROW_STATUS_NO_PRICE,
+            ))
             continue
         value = price.chaos / exalted_chaos
         display_rows.append(RewardPriceRow(
             top, bottom, format_exalted_unit_price(value), value,
         ))
     return sorted(highlight_highest_price_rows(display_rows), key=lambda row: row.top)
+
+
+def unrecognized_display_rows(
+    bands: Sequence["RowBand"],
+    recognized_indices: set[int],
+    *,
+    vertical_offset: int,
+    vertical_scale: float,
+) -> list[RewardPriceRow]:
+    """Mark every detected band whose reward name never became safe to show.
+
+    Positions come from the first frame's bands: the identities agree by row
+    index, so the band at an index nobody could name is exactly the card the
+    player is looking at.
+    """
+    return [
+        RewardPriceRow(
+            round(vertical_offset + band.top * vertical_scale),
+            round(vertical_offset + band.bottom * vertical_scale),
+            UNRECOGNIZED_ROW_TEXT,
+            None,
+            show_currency_icon=False,
+            status=ROW_STATUS_UNRECOGNIZED,
+        )
+        for index, band in enumerate(bands)
+        if index not in recognized_indices
+    ]
 
 
 class ScanController:
@@ -311,7 +376,11 @@ class ScanController:
         if attempted:
             steps.append(f"Retry pass recovered {recovered}/{attempted} rows")
 
-        stable = [row for row in stable_reward_identities(frames) if row.price_name]
+        by_index = stable_identities_by_index(frames)
+        recognized = {
+            index for index, row in by_index.items() if row.price_name
+        }
+        stable = [by_index[index] for index in sorted(recognized)]
         steps.append(f"Names confirmed across frames: {len(stable)}")
         if not stable:
             samples = list(dict.fromkeys(
@@ -330,6 +399,15 @@ class ScanController:
             vertical_scale=vertical_scale,
         )
         first = prepared[0]
+        rows = sorted(
+            rows + unrecognized_display_rows(
+                first.bands,
+                recognized,
+                vertical_offset=vertical_offset,
+                vertical_scale=vertical_scale,
+            ),
+            key=lambda row: row.top,
+        )
         return ScanResult(
             rows=tuple(rows),
             stable_count=len(stable),
@@ -390,12 +468,9 @@ class ScanController:
         )
         steps.append(f"Priced {priced_count}/{len(priceable)} rewards ({league})")
 
-        rows = build_reward_display_rows(
+        # A reward poe.ninja does not price is no longer a failed scan: the
+        # row is shown with that reason on it, which is what the player needs.
+        return build_reward_display_rows(
             stable, prices, exalted_chaos,
             vertical_offset=vertical_offset, vertical_scale=vertical_scale,
         )
-        if not rows:
-            raise ScanError(
-                "poe.ninja has no price for any identified reward.", steps,
-            )
-        return rows

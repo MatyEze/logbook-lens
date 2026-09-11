@@ -13,10 +13,16 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from . import capture, ocr
 from .config import AppConfig, load_config, save_config
-from .controller import ScanController, ScanError, ScanResult
+from .controller import ROW_STATUS_PRICED, ScanController, ScanError, ScanResult
 from .hotkeys import GlobalHotkey
 from .matching import SafeRewardNameResolver, load_reward_name_bundle
-from .overlay import PriceOverlay, logbook_icon_path
+from .overlay import (
+    PriceOverlay,
+    detected_row_rects,
+    failure_status,
+    logbook_icon_path,
+    scanning_status,
+)
 from .pricing import ExpeditionPriceService
 from .region_dialog import choose_region
 from .settings_dialog import SettingsDialog
@@ -28,6 +34,8 @@ CAPTURE_FRAME_INTERVAL_MS = 220
 PANEL_MONITOR_INTERVAL_MS = 650
 PANEL_MONITOR_MISSES_BEFORE_HIDE = 2
 TRAY_MESSAGE_TIMEOUT_MS = 6000
+# Long enough to read the reason without leaving the game covered.
+FAILURE_PLATE_TIMEOUT_MS = 5000
 # Two hours: often enough to pick a release up the same session, rare enough
 # that a played evening spends almost no time talking to GitHub.
 UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000
@@ -38,7 +46,11 @@ class ExpeditionOverlayApp(QObject):
 
     _scan_requested = Signal()
     _scan_finished = Signal(object)
+    _rows_detected = Signal(object)
     _scan_failed = Signal(str)
+    # Startup and update problems are not a scan the player just asked for, so
+    # they stay in the tray instead of covering the game with a red plate.
+    _startup_failed = Signal(str)
     _update_found = Signal(object)
     _update_failed = Signal(str)
 
@@ -71,6 +83,12 @@ class ExpeditionOverlayApp(QObject):
         self._bands: tuple = ()
         self._capture_panel_width = 0
         self._monitor_misses = 0
+        # Bumped by every overlay change, so a pending failure-plate timeout
+        # can tell whether it is still hiding its own plate.
+        self._overlay_generation = 0
+        # The generation the running scan drew its plate in; anything the
+        # worker thread reports later belongs to that plate or to nothing.
+        self._scan_generation = -1
 
         self._monitor = QTimer(self)
         self._monitor.setInterval(PANEL_MONITOR_INTERVAL_MS)
@@ -84,7 +102,9 @@ class ExpeditionOverlayApp(QObject):
 
         self._scan_requested.connect(self.request_scan)
         self._scan_finished.connect(self._show_result)
-        self._scan_failed.connect(self._report_failure)
+        self._rows_detected.connect(self._show_detected_rows)
+        self._scan_failed.connect(self._report_scan_failure)
+        self._startup_failed.connect(self._report_failure)
         self._update_found.connect(self._offer_update)
         self._update_failed.connect(self._report_failure)
 
@@ -114,6 +134,7 @@ class ExpeditionOverlayApp(QObject):
         self._ocr.close()
 
     def hide_overlay(self) -> None:
+        self._overlay_generation += 1
         self._overlay.hide()
         self._monitor.stop()
 
@@ -124,10 +145,10 @@ class ExpeditionOverlayApp(QObject):
                 self._config.ocr_language, helper_path=self._config.ocr_helper_path,
             )
         except RuntimeError as error:
-            self._scan_failed.emit(str(error))
+            self._startup_failed.emit(str(error))
             return
         if not available:
-            self._scan_failed.emit(str(ocr.missing_language_error(
+            self._startup_failed.emit(str(ocr.missing_language_error(
                 self._config.ocr_language,
             )))
             return
@@ -217,7 +238,9 @@ class ExpeditionOverlayApp(QObject):
             return False
         capture_rect = capture.capture_rect_for_region(client_rect, self._config.region)
         if capture_rect is None or capture_rect.isEmpty():
-            self._report_failure(
+            self._client_rect = QRect(client_rect)
+            self._capture_rect = None
+            self._report_scan_failure(
                 "The reward region is not set. Use the tray menu: Set region."
             )
             return False
@@ -227,14 +250,35 @@ class ExpeditionOverlayApp(QObject):
         self._client_rect = QRect(client_rect)
         self._capture_rect = QRect(capture_rect)
         self._captures = []
+        # Reading the window takes about a second, so the plate says the
+        # hotkey arrived before any price can.
+        self._show_status(client_rect, self._status_anchor(), scanning_status())
+        self._scan_generation = self._overlay_generation
         self._capture_frame()
         return True
+
+    def _status_anchor(self) -> QRect | None:
+        """The reward region in the overlay's own coordinates, if it is known."""
+        client_rect = self._client_rect
+        capture_rect = self._capture_rect
+        if client_rect is None or capture_rect is None:
+            return None
+        return capture_rect.translated(-client_rect.topLeft())
+
+    def _show_status(self, client_rect: QRect, anchor: QRect | None, status) -> None:
+        self._overlay_generation += 1
+        self._overlay.show_status(client_rect, anchor, status)
+
+    def _hide_status(self, generation: int) -> None:
+        """Retire a failure plate unless something newer has replaced it."""
+        if generation != self._overlay_generation:
+            return
+        self.hide_overlay()
 
     def _capture_frame(self) -> None:
         image = capture.grab_rect(self._capture_rect)
         if image.isNull():
-            self._running = False
-            self._report_failure("The game window could not be captured.")
+            self._report_scan_failure("The game window could not be captured.")
             return
         self._captures.append(image)
         if len(self._captures) < CAPTURE_FRAME_COUNT:
@@ -253,6 +297,17 @@ class ExpeditionOverlayApp(QObject):
         """Run preprocessing, OCR and pricing away from the UI thread."""
         try:
             prepared = [ocr.prepare_qimage_rows(image) for image in images]
+            # The rows are known long before their prices are, and showing
+            # them early is what tells the player a missing price was read
+            # and not simply overlooked.
+            self._rows_detected.emit(detected_row_rects(
+                prepared[0].bands,
+                prepared[0].width,
+                prepared[0].height,
+                prepared[0].panel_width,
+                capture_rect,
+                client_rect,
+            ))
             result = self._controller.scan(
                 prepared,
                 vertical_offset=capture_rect.y() - client_rect.y(),
@@ -267,6 +322,17 @@ class ExpeditionOverlayApp(QObject):
             return
         self._scan_finished.emit((client_rect, result))
 
+    def _show_detected_rows(self, rects) -> None:
+        """Outline the rows the reader found, while the prices are still coming.
+
+        The worker thread reports them, so a scan that was hidden, replaced or
+        already finished in the meantime must draw nothing: only the plate this
+        very scan put on screen may grow outlines.
+        """
+        if not self._running or self._overlay_generation != self._scan_generation:
+            return
+        self._overlay.set_status_highlights(rects)
+
     def _show_result(self, payload) -> None:
         client_rect, result = payload
         self._running = False
@@ -277,6 +343,7 @@ class ExpeditionOverlayApp(QObject):
         self._capture_panel_width = result.capture_panel_width
         # Rows and panel_right are already in client coordinates, so the
         # overlay's source space must be the client rect, not the capture frame.
+        self._overlay_generation += 1
         try:
             self._overlay.show_prices(
                 client_rect,
@@ -286,18 +353,39 @@ class ExpeditionOverlayApp(QObject):
                 list(result.rows),
             )
         except Exception as error:  # noqa: BLE001 - final UI boundary is reported
+            # The overlay itself is what failed, so nothing is drawn on it;
+            # the tray is the only channel left.
+            self.hide_overlay()
             self._report_failure(f"The prices could not be displayed: {error}")
             return
         self._monitor_misses = 0
         self._monitor.start()
+        priced = sum(row.status == ROW_STATUS_PRICED for row in result.rows)
         self._tray.setToolTip(
             f"{self._tray_tooltip()} - showing "
-            f"{len(result.rows)}/{result.stable_count} rewards"
+            f"{priced}/{result.stable_count} rewards"
         )
 
     def _report_failure(self, message: str) -> None:
         self._running = False
         self._notify(message, QSystemTrayIcon.Warning)
+
+    def _report_scan_failure(self, message: str) -> None:
+        """Say why the scan the player just asked for produced nothing.
+
+        Windows swallows tray balloons while the game holds the screen full,
+        so the plate over the reward region is the channel that arrives; the
+        balloon stays for anyone sitting on the desktop.
+        """
+        self._report_failure(message)
+        client_rect = self._client_rect
+        if client_rect is None:
+            return
+        self._show_status(client_rect, self._status_anchor(), failure_status(message))
+        generation = self._overlay_generation
+        QTimer.singleShot(
+            FAILURE_PLATE_TIMEOUT_MS, lambda: self._hide_status(generation),
+        )
 
     def _check_panel(self) -> None:
         """Hide the overlay once the reward panel is gone for two checks."""

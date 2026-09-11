@@ -117,6 +117,15 @@ Default: <kbd>Alt</kbd>+<kbd>E</kbd>. Change it under **Settings...** by
 pressing the combination you want. The hotkey is global, so it also works while
 the game has focus.
 
+While the tool reads the window, a **Scanning rewards** plate sits over the
+reward region, so a press that arrived is never mistaken for one that did not.
+Every reward row the reader finds is outlined as soon as it is found, which is
+how you can tell a row that has no price from a row that was never seen.
+If the scan cannot finish - no region set, no capture, no prices - a red
+**Scan failed** plate says why for a few seconds. The tray balloon still
+carries the same message, but Windows hides balloons while the game runs
+fullscreen, which is exactly why the plate is there.
+
 ## Configuration
 
 Settings live in `%APPDATA%\logbook-lens\config.json`:
@@ -135,8 +144,9 @@ Settings live in `%APPDATA%\logbook-lens\config.json`:
 
 ## How a reward becomes a price
 
-Every stage is allowed to answer "I do not know", and an unknown row is simply
-not given a price. A wrong price is worse than a missing one.
+Every stage is allowed to answer "I do not know", and a row it cannot answer
+for is marked with the reason instead of being given a price. A wrong price
+is worse than a missing one.
 
 1. Three frames are captured about 220 ms apart, so an animating panel cannot
    produce a single lucky misread.
@@ -147,12 +157,17 @@ not given a price. A wrong price is worse than a missing one.
 4. The text is folded to lowercase alphanumerics and matched against the
    bundled reward names. A match is trusted only when it is clearly better than
    the runner-up, and never when a level or a parenthesized variant is missing.
-5. A row is shown only when two frames agree, or when exactly one frame read it
+5. A row is named only when two frames agree, or when exactly one frame read it
    exactly and no other frame disagreed. Rows nothing could read are retried
    once with three alternative preprocessings.
 6. Confirmed names are priced against the poe.ninja PoE2 Currency Exchange
    overview (categories: Currency, Expedition, UncutGems, Runes, Verisium),
    cached for 31 minutes and converted to Exalted Orbs per unit.
+7. Whatever is left over is still shown: a row no name could be confirmed for
+   is marked **Unrecognized**, and a confirmed reward the exchange does not
+   list is marked **No poe.ninja price**. Both are red plates beside the row,
+   in the same place as the prices, so nothing the reader saw disappears
+   without a reason next to it.
 
 ## Updating the reward dictionary
 

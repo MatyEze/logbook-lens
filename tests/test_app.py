@@ -1,15 +1,119 @@
-"""Import-level checks for the tray shell.
+"""Checks for the tray shell.
 
-The shell is thin Qt glue around modules that are covered on their own, so it
-is verified for wiring rather than behaviour: a broken import or a renamed
-collaborator must fail here instead of at the user's first hotkey press.
+The shell is thin Qt glue around modules that are covered on their own, so
+most of it is verified for wiring rather than behaviour: a broken import or a
+renamed collaborator must fail here instead of at the user's first hotkey
+press. What the player actually sees during a scan is covered for real, with
+the window, the screen grabs and the overlay replaced by stand-ins.
 """
 
 import inspect
 
-from expedition_overlay import app, ocr
-from expedition_overlay.controller import ScanController
+import pytest
+from PySide6.QtCore import QRect
+from PySide6.QtGui import QImage
+
+from expedition_overlay import app, capture, ocr
+from expedition_overlay.controller import (
+    RewardPriceRow,
+    ScanController,
+    ScanError,
+    ScanResult,
+)
+from expedition_overlay.overlay import (
+    STATUS_FAILURE_PREFIX,
+    STATUS_KIND_FAILURE,
+    STATUS_KIND_SCANNING,
+    scanning_status,
+)
 from expedition_overlay.version import __version__
+
+CLIENT_RECT = QRect(100, 50, 800, 600)
+CAPTURE_RECT = QRect(300, 200, 200, 150)
+
+
+class _StubUpdater:
+    """A development checkout: nothing to download and nothing to restart into."""
+
+    available = False
+
+    def current_version(self) -> str:
+        return "0.0.0"
+
+    def check(self):
+        return None
+
+    def download(self, result) -> bool:
+        return False
+
+    def apply_and_restart(self, result) -> bool:
+        return False
+
+
+class _RecordingOverlay:
+    """Stands in for the widget and remembers what it was asked to draw."""
+
+    def __init__(self):
+        self.statuses = []
+        self.highlights = []
+        self.prices = []
+        self.hides = 0
+
+    def set_status_highlights(self, rects):
+        self.highlights.append(tuple(rects))
+
+    def show_status(self, client_rect, anchor, status):
+        self.statuses.append((
+            QRect(client_rect), None if anchor is None else QRect(anchor), status,
+        ))
+
+    def show_prices(self, client_rect, source_width, source_height, panel_right, rows):
+        self.prices.append((QRect(client_rect), tuple(rows), panel_right))
+
+    def hide(self):
+        self.hides += 1
+
+    def set_style(self, **_style):
+        pass
+
+
+class _Band:
+    def __init__(self, top: int, bottom: int):
+        self.top = top
+        self.bottom = bottom
+
+
+class _PreparedFrame:
+    """The part of ocr.PreparedOcrFrame the row outlines are measured from."""
+
+    def __init__(self):
+        self.width = 400
+        self.height = 300
+        self.panel_width = 360
+        self.bands = (_Band(0, 100), _Band(120, 260))
+
+
+@pytest.fixture()
+def tray_app(qapp, tmp_path, monkeypatch):
+    """A real shell whose overlay and tray messages are recorded, not shown."""
+    shell = app.ExpeditionOverlayApp(
+        config_path=tmp_path / "config.json", updater=_StubUpdater(),
+    )
+    overlay = _RecordingOverlay()
+    shell._overlay = overlay
+    notifications: list[str] = []
+    monkeypatch.setattr(
+        shell, "_notify", lambda message, icon: notifications.append(message),
+    )
+    monkeypatch.setattr(capture, "path_of_exile_client_rect", lambda: QRect(CLIENT_RECT))
+    monkeypatch.setattr(
+        capture, "capture_rect_for_region",
+        lambda client_rect, region: QRect(CAPTURE_RECT),
+    )
+    try:
+        yield shell, overlay, notifications
+    finally:
+        shell.close()
 
 
 def test_the_tray_shell_imports_and_exposes_its_entry_point():
@@ -124,3 +228,140 @@ def test_the_tray_tooltip_shows_the_running_version():
 
     assert "self._updater.current_version()" in source
     assert __version__.count(".") == 2, "the version must stay a three-part string"
+
+
+def test_a_scan_says_so_over_the_reward_region_before_any_price_exists(
+    tray_app, monkeypatch,
+):
+    shell, overlay, _ = tray_app
+    monkeypatch.setattr(shell, "_capture_frame", lambda: None)
+
+    assert shell.request_scan() is True
+
+    client_rect, anchor, status = overlay.statuses[-1]
+    assert len(overlay.statuses) == 1
+    assert status.kind == STATUS_KIND_SCANNING
+    assert client_rect == CLIENT_RECT
+    assert anchor == QRect(200, 150, 200, 150), (
+        "the region must be drawn in the overlay's client coordinates"
+    )
+
+
+def test_a_capture_that_fails_reaches_the_screen_and_the_tray(tray_app, monkeypatch):
+    shell, overlay, notifications = tray_app
+    monkeypatch.setattr(capture, "grab_rect", lambda rect: QImage())
+
+    shell.request_scan()
+
+    kinds = [status.kind for _, _, status in overlay.statuses]
+    assert kinds == [STATUS_KIND_SCANNING, STATUS_KIND_FAILURE]
+    assert overlay.statuses[-1][2].text.startswith(STATUS_FAILURE_PREFIX)
+    assert "could not be captured" in notifications[-1]
+    assert shell._running is False
+
+
+def test_a_missing_region_is_reported_without_pretending_to_know_where(
+    tray_app, monkeypatch,
+):
+    shell, overlay, notifications = tray_app
+    monkeypatch.setattr(capture, "capture_rect_for_region", lambda client, region: None)
+
+    assert shell.request_scan() is False
+
+    _, anchor, status = overlay.statuses[-1]
+    assert len(overlay.statuses) == 1
+    assert anchor is None, "there is no region to point at yet"
+    assert status.kind == STATUS_KIND_FAILURE
+    assert "Set region" in status.text
+    assert "Set region" in notifications[-1]
+
+
+def test_prices_replace_whatever_status_was_on_screen(tray_app):
+    shell, overlay, _ = tray_app
+    result = ScanResult(
+        rows=(RewardPriceRow(10, 30, "5.5 ex/ea", 5.5),),
+        stable_count=1,
+        source_width=200,
+        source_height=150,
+        panel_right=180,
+        capture_panel_width=200,
+        bands=(),
+    )
+
+    shell._show_result((QRect(CLIENT_RECT), result))
+
+    assert overlay.statuses == []
+    assert overlay.prices[-1][0] == CLIENT_RECT
+    assert overlay.prices[-1][2] == 180, (
+        "the panel's right edge is what keeps every plate outside the region"
+    )
+    assert shell._running is False
+
+
+def test_startup_and_update_problems_never_cover_the_game(tray_app):
+    shell, overlay, notifications = tray_app
+
+    shell._startup_failed.emit("The OCR language pack is missing.")
+    shell._update_failed.emit("Version 9.9.9 could not be installed.")
+
+    assert overlay.statuses == []
+    assert len(notifications) == 2
+
+
+def test_the_warm_up_reports_a_startup_problem_not_a_failed_scan():
+    source = inspect.getsource(app.ExpeditionOverlayApp._warm_up)
+
+    assert "self._startup_failed.emit" in source
+    assert "_scan_failed" not in source, (
+        "a missing language pack at startup is not a scan the player asked for"
+    )
+
+
+def test_every_row_the_reader_found_is_outlined_before_the_prices_arrive(
+    tray_app, monkeypatch,
+):
+    shell, overlay, _ = tray_app
+    monkeypatch.setattr(shell, "_capture_frame", lambda: None)
+    shell.request_scan()
+    monkeypatch.setattr(ocr, "prepare_qimage_rows", lambda image: _PreparedFrame())
+
+    def _no_names(*_args, **_kwargs):
+        raise ScanError("No reward names were read.")
+
+    monkeypatch.setattr(shell._controller, "scan", _no_names)
+
+    shell._process([object()], QRect(CLIENT_RECT), QRect(CAPTURE_RECT))
+
+    assert overlay.highlights[-1] == (
+        QRect(200, 150, 180, 50), QRect(200, 210, 180, 70),
+    ), "the outlines must land on the reward rows in client coordinates"
+
+
+def test_rows_found_after_the_overlay_moved_on_are_never_drawn(tray_app):
+    shell, overlay, _ = tray_app
+    shell._running = True
+    shell._scan_generation = shell._overlay_generation
+    shell.hide_overlay()
+
+    shell._rows_detected.emit((QRect(0, 0, 10, 10),))
+
+    assert overlay.highlights == [], "a hidden overlay gets no late outlines"
+    shell._running = False
+    shell._scan_generation = shell._overlay_generation
+    shell._rows_detected.emit((QRect(0, 0, 10, 10),))
+    assert overlay.highlights == [], "a finished scan gets none either"
+
+
+def test_a_stale_failure_timeout_never_hides_a_newer_plate(tray_app):
+    shell, overlay, _ = tray_app
+    shell._client_rect = QRect(CLIENT_RECT)
+    shell._report_scan_failure("The game window could not be captured.")
+    stale = shell._overlay_generation
+    shell._show_status(QRect(CLIENT_RECT), None, scanning_status())
+
+    shell._hide_status(stale)
+
+    assert overlay.hides == 0
+    shell._hide_status(shell._overlay_generation)
+    assert overlay.hides == 1
+    assert app.FAILURE_PLATE_TIMEOUT_MS >= 3000
