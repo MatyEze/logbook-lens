@@ -99,7 +99,7 @@ def test_the_overlay_draws_a_translucent_plate_and_nothing_outside_it(qapp):
     overlay._source_width = 420
     overlay._source_height = 120
     overlay._panel_width = 120
-    overlay._rows = [RewardPriceRow(40, 60, "5.5 ex/ea", 5.5)]
+    overlay._rows = [RewardPriceRow(40, 60, "5.5 ex/each", 5.5)]
     image = QImage(overlay.size(), QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(Qt.transparent)
 
@@ -336,7 +336,7 @@ def test_showing_prices_clears_the_detected_row_outlines(qapp):
 def test_a_status_replaces_whatever_prices_were_on_screen(qapp):
     overlay = PriceOverlay()
     overlay.resize(400, 300)
-    overlay._rows = [RewardPriceRow(40, 60, "5.5 ex/ea", 5.5)]
+    overlay._rows = [RewardPriceRow(40, 60, "5.5 ex/each", 5.5)]
 
     overlay.show_status(QRect(0, 0, 400, 300), None, scanning_status())
 

@@ -41,6 +41,19 @@ _QUANTITY_MARKER = re.compile(
     r"(?:^|\s|[|'\"’·,.])"
     r"(?:(?P<count>\d{1,3})\s*(?:[xX×,=])|(?P<one>[lI|]\s*[xX×]|ⅸ))\s*",
 )
+#: What a lost leading digit looks like in front of a marker: ``1 2x``, ``|2x``.
+_POSSIBLE_LOST_DIGIT = re.compile(
+    r"(?:[0-9|]|(?:^|[^A-Za-z])[oOdDqQlIi!/\\\[\]sSbBzZgG]+)$",
+)
+# Stack sizes the Expedition panel offers as of game 1.0.0, taken from
+# third-party reward lists.  A patch can change them: update both sets here.
+# Ten is offered only for the rewards in the second set.
+EXPEDITION_STACK_SIZES = frozenset({1, 2, 3, 4, 5, 6, 10})
+STACK_OF_TEN_REWARDS = frozenset({"Divine Orb", "Chaos Orb"})
+#: Windows OCR reads of ``10x`` such as ``lox``, ``IOX`` and ``1 Ox``.
+_MISREAD_TEN_MARKER = re.compile(r"(?<![a-z0-9|])[1li] ?[o0]x", re.IGNORECASE)
+#: How closely the text after a marker must read like the confirmed reward name.
+_QUANTITY_NAME_SCORE = 0.72
 _LEVEL_NUMBER = re.compile(r"level(\d+)")
 
 
@@ -87,6 +100,46 @@ def parse_quantity_ocr(text: str) -> int | None:
     if re.match(r"(?:[lI|]x|ⅸ)", compact, re.IGNORECASE):
         return 1
     return None
+
+
+def is_offered_stack_size(name: str, quantity: int) -> bool:
+    """Return whether the panel can offer ``name`` in a stack of ``quantity``."""
+    if quantity == 10:
+        return name in STACK_OF_TEN_REWARDS
+    return quantity in EXPEDITION_STACK_SIZES
+
+
+def read_stack_quantity(text: str, name: str) -> int | None:
+    """Return the stack size printed in front of ``name``, or ``None`` if unsure.
+
+    The result multiplies a price, so this is stricter than the markers used to
+    find a name: the marker must sit directly before the name, nothing around it
+    may look like another digit, and every marker in the text must agree.
+    A misread ``10x`` is only repaired for rewards that come in tens.
+    """
+    if name in STACK_OF_TEN_REWARDS:
+        text = _MISREAD_TEN_MARKER.sub("10x", text)
+    name_key = candidate_key(name)
+    quantities: set[int] = set()
+    for match in _QUANTITY_MARKER.finditer(text):
+        following = text[match.end():]
+        if not any(
+            SequenceMatcher(None, candidate_key(part), name_key).ratio()
+            >= _QUANTITY_NAME_SCORE
+            for part in (following, *following.splitlines()[:1])
+        ):
+            continue
+        count = match.group("count")
+        preceding = text[: match.start("count" if count else "one")]
+        if (
+            _POSSIBLE_LOST_DIGIT.search(preceding.rstrip(" \t\r\n'\"’·,."))
+            or following[:1].isdigit()
+            or _QUANTITY_MARKER.match(following)
+            or (count and count.startswith("0"))
+        ):
+            return None
+        quantities.add(int(count) if count else 1)
+    return quantities.pop() if len(quantities) == 1 else None
 
 
 def reward_text_candidates(text: str) -> tuple[str, ...]:

@@ -24,8 +24,11 @@ Press the hotkey while the reward window is open. The tool captures the region
 you configured once, reads the reward names, prices them, and shows one price
 plate per row. The overlay disappears on its own when you close the window.
 
-Prices are shown as Exalted Orbs per unit, and the most valuable row is
-highlighted in green.
+Prices are shown in Exalted Orbs for the whole stack, so a `2x` row at 13 ex
+each reads `26 ex`. When the stack size could not be read reliably, the row
+shows the price of one unit instead, marked `ex/each`. The row with the highest
+stack total is highlighted in green; `ex/each` rows are left out of that
+comparison, so check them yourself.
 
 ## Installing a release
 
@@ -165,10 +168,15 @@ is worse than a missing one.
    the runner-up, and never when a level or a parenthesized variant is missing.
 5. A row is named only when two frames agree, or when exactly one frame read it
    exactly and no other frame disagreed. Rows nothing could read are retried
-   once with three alternative preprocessings.
+   once with three alternative preprocessings. The stack size needs two frames
+   that read the same number next to the name and none that read another;
+   otherwise it stays unknown and the row keeps its `ex/each` price. Sizes the
+   panel never offers are rejected. A `10x`, even garbled as `lox`, is accepted
+   only for Divine Orb and Chaos Orb, the rewards that come in tens.
 6. Confirmed names are priced against the poe.ninja PoE2 Currency Exchange
-   overview (categories: Currency, Expedition, UncutGems, Runes, Verisium),
-   cached for 31 minutes and converted to Exalted Orbs per unit.
+   overview (categories: Currency, Expedition, UncutGems, Runes, Verisium, Ritual),
+   cached for 31 minutes, converted to Exalted Orbs per unit and multiplied by
+   the stack size when it is known.
 7. Whatever is left over is still shown: a row no name could be confirmed for
    is marked **Unrecognized**, and a confirmed reward the exchange does not
    list is marked **No poe.ninja price**. Both are red plates beside the row,

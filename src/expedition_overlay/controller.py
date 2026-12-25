@@ -13,7 +13,13 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, Literal, Sequence
 
-from .matching import RANDOM_CURRENCY_REWARD_ID, SafeRewardNameResolver, normalize_text
+from .matching import (
+    RANDOM_CURRENCY_REWARD_ID,
+    SafeRewardNameResolver,
+    is_offered_stack_size,
+    normalize_text,
+    read_stack_quantity,
+)
 from .pricing import ExpeditionPriceService, RewardPrice
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, keeps Qt out of import
@@ -58,6 +64,8 @@ class RewardIdentity:
     display_name: str
     price_name: str
     exact_match: bool = False
+    #: Stack size, or ``None`` when it could not be read reliably.
+    quantity: int | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +80,8 @@ class RewardPriceRow:
     show_currency_icon: bool = True
     #: A priced row by default, so every existing constructor keeps its meaning.
     status: RowStatus = ROW_STATUS_PRICED
+    #: Value of the whole stack, or ``None`` when its size is unknown.
+    total_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +116,9 @@ def stable_identities_by_index(
     no other frame read that row as something else. The row index is kept
     because a row that never agreed still has to be marked on screen, and its
     position comes from the band at the same index.
+
+    The quantity is held to a stricter rule than the name, because a wrong one
+    silently multiplies the price: see :func:`_agreed_quantity`.
     """
     if not frames:
         return {}
@@ -128,8 +141,34 @@ def stable_identities_by_index(
             exact_name = exact_names.pop()
             agreeing = [row for row in exact_rows if row.price_name == exact_name]
         agreeing.sort(key=lambda row: (row.top, row.bottom))
-        stable[index] = agreeing[len(agreeing) // 2]
+        stable[index] = replace(
+            agreeing[len(agreeing) // 2],
+            quantity=_agreed_quantity(
+                agreeing, named_rows, required_votes=required_votes,
+            ),
+        )
     return stable
+
+
+def _agreed_quantity(
+    agreeing: Sequence[RewardIdentity],
+    named_rows: Sequence[RewardIdentity],
+    *,
+    required_votes: int,
+) -> int | None:
+    """Return the quantity enough frames read, unless any frame read another.
+
+    Frames that could not read a quantity do not vote either way. A size the
+    panel never offers for this reward is a misread: it still counts as a
+    disagreement, and is never returned even when every frame repeats it.
+    """
+    quantities = {row.quantity for row in named_rows if row.quantity is not None}
+    votes = sum(row.quantity is not None for row in agreeing)
+    if len(quantities) != 1 or votes < required_votes:
+        return None
+    quantity = quantities.pop()
+    offered = is_offered_stack_size(agreeing[0].display_name, quantity)
+    return quantity if offered else None
 
 
 def select_retry_resolution(
@@ -194,16 +233,24 @@ def retry_unresolved_identities(
         if selected is None:
             continue
         display_name, price_name, exact_match = selected
+        # The variants are views of one frame, so together they cast one vote.
+        quantities = {
+            read_stack_quantity(raw_text, display_name) for raw_text in raw_group
+        } - {None}
         row = frames[frame_index][row_index]
         frames[frame_index][row_index] = RewardIdentity(
             row.top, row.bottom, display_name, price_name, exact_match,
+            quantity=quantities.pop() if len(quantities) == 1 else None,
         )
         recovered += 1
     return recovered, len(groups), raw_texts
 
 
-def format_exalted_unit_price(value: float) -> str:
-    """Format a per-unit price with a precision that suits its magnitude."""
+def format_exalted_price(value: float, *, per_unit: bool) -> str:
+    """Format a price with a precision that suits its magnitude.
+
+    ``/each`` marks a price that covers one unit, not the whole stack.
+    """
     if value < 0.01:
         amount = "<0.01"
     elif value < 1:
@@ -212,28 +259,32 @@ def format_exalted_unit_price(value: float) -> str:
         amount = f"{value:.1f}".rstrip("0").rstrip(".")
     else:
         amount = f"{value:.0f}"
-    return f"{amount} ex/ea"
+    return f"{amount} ex/each" if per_unit else f"{amount} ex"
 
 
 def highlight_highest_price_rows(rows: list[RewardPriceRow]) -> list[RewardPriceRow]:
-    """Mark every row that ties for the highest unit price."""
+    """Mark every row that ties for the highest stack total.
+
+    A row whose stack size is unknown has no total to compare, so it never
+    takes part.
+    """
     if not rows:
         return []
-    numeric_prices = [
-        row.unit_price
+    totals = [
+        row.total_price
         for row in rows
-        if row.unit_price is not None and row.status == ROW_STATUS_PRICED
+        if row.total_price is not None and row.status == ROW_STATUS_PRICED
     ]
-    if not numeric_prices:
+    if not totals:
         return [replace(row, highlighted=False) for row in rows]
-    highest_price = max(numeric_prices)
+    highest_total = max(totals)
     return [
         replace(
             row,
             highlighted=(
                 row.status == ROW_STATUS_PRICED
-                and row.unit_price is not None
-                and row.unit_price == highest_price
+                and row.total_price is not None
+                and row.total_price == highest_total
             ),
         )
         for row in rows
@@ -280,8 +331,14 @@ def build_reward_display_rows(
             ))
             continue
         value = price.chaos / exalted_chaos
+        total = None if row.quantity is None else value * row.quantity
+        text = (
+            format_exalted_price(value, per_unit=True)
+            if total is None
+            else format_exalted_price(total, per_unit=False)
+        )
         display_rows.append(RewardPriceRow(
-            top, bottom, format_exalted_unit_price(value), value,
+            top, bottom, text, value, total_price=total,
         ))
     return sorted(highlight_highest_price_rows(display_rows), key=lambda row: row.top)
 
@@ -435,6 +492,7 @@ class ScanController:
                 display_name, price_name, exact_match = resolved
                 frame.append(RewardIdentity(
                     band.top, band.bottom, display_name, price_name, exact_match,
+                    quantity=read_stack_quantity(raw, display_name),
                 ))
             frames.append(frame)
             offset += len(prepared_frame.images)

@@ -17,7 +17,7 @@ from expedition_overlay.controller import (
     ScanController,
     ScanError,
     build_reward_display_rows,
-    format_exalted_unit_price,
+    format_exalted_price,
     highlight_highest_price_rows,
     priceable_reward_identities,
     retry_unresolved_identities,
@@ -25,7 +25,11 @@ from expedition_overlay.controller import (
     stable_reward_identities,
     unrecognized_display_rows,
 )
-from expedition_overlay.matching import RANDOM_CURRENCY_REWARD_ID
+from expedition_overlay.matching import (
+    RANDOM_CURRENCY_REWARD_ID,
+    SafeRewardNameResolver,
+    load_reward_name_bundle,
+)
 from expedition_overlay.ocr import PreparedOcrFrame, RowBand
 
 
@@ -90,6 +94,38 @@ def test_three_different_fuzzy_candidates_are_rejected():
     assert stable_reward_identities(frames) == []
 
 
+def _stack(quantity, name="Chaos Orb"):
+    return RewardIdentity(10, 30, name, name, True, quantity=quantity)
+
+
+@pytest.mark.parametrize(
+    ("readings", "expected"),
+    [
+        ((2, 2, 2), 2),
+        ((2, None, 2), 2),
+        ((2, 2, 3), None),
+        ((2, None, None), None),
+        ((10, 10, 10), 10),
+        ((7, 7, 7), None),
+        ((40, 40, 40), None),
+        ((None, None, None), None),
+    ],
+)
+def test_a_quantity_needs_two_frames_and_no_disagreement(readings, expected):
+    [row] = stable_reward_identities([[_stack(quantity)] for quantity in readings])
+
+    assert row.price_name == "Chaos Orb", "the name does not depend on the quantity"
+    assert row.quantity == expected
+
+
+def test_a_frame_that_named_the_row_differently_can_still_veto_its_quantity():
+    [row] = stable_reward_identities([
+        [_stack(2)], [_stack(2)], [_stack(3, "Exalted Orb")],
+    ])
+
+    assert (row.price_name, row.quantity) == ("Chaos Orb", None)
+
+
 # -- retry pass -------------------------------------------------------------
 
 
@@ -130,6 +166,23 @@ def test_retry_only_sends_unresolved_rows_and_recovers_them():
     assert raw == ["1x Cyclonic Alloy", "1x Cyclonic Alloy"]
     assert frames[0][0].price_name == "Exalted Orb"
     assert frames[0][1].price_name == "Cyclonic Alloy"
+    assert frames[0][1].quantity == 1
+
+
+def test_retry_variants_that_disagree_on_the_quantity_leave_it_unknown():
+    prepared = [_frame((RowBand(10, 30),), (b"row",))]
+    frames = [[RewardIdentity(10, 30, "", "")]]
+    ocr = Mock()
+    ocr.recognize.return_value = ["1x Cyclonic Alloy", "7x Cyclonic Alloy"]
+    resolver = Mock()
+    resolver.resolve.return_value = ("Cyclonic Alloy", "Cyclonic Alloy", True)
+
+    retry_unresolved_identities(
+        prepared, frames, ocr, resolver, Mock(return_value={0: (b"a", b"b")}),
+    )
+
+    assert frames[0][0].price_name == "Cyclonic Alloy"
+    assert frames[0][0].quantity is None
 
 
 def test_retry_skips_a_row_that_is_already_stable():
@@ -152,28 +205,71 @@ def test_retry_skips_a_row_that_is_already_stable():
 # -- display rows -----------------------------------------------------------
 
 
-def test_unit_price_formatting_scales_precision_with_magnitude():
-    assert format_exalted_unit_price(0.004) == "<0.01 ex/ea"
-    assert format_exalted_unit_price(0.85) == "0.85 ex/ea"
-    assert format_exalted_unit_price(5.25) == "5.2 ex/ea"
-    assert format_exalted_unit_price(12.4) == "12 ex/ea"
+@pytest.mark.parametrize(
+    ("value", "amount"),
+    [(0.004, "<0.01"), (0.85, "0.85"), (5.25, "5.2"), (12.4, "12")],
+)
+def test_price_formatting_scales_precision_with_magnitude(value, amount):
+    assert format_exalted_price(value, per_unit=True) == f"{amount} ex/each"
+    assert format_exalted_price(value, per_unit=False) == f"{amount} ex"
 
 
-def test_only_the_highest_priced_rows_are_highlighted():
+def test_only_the_highest_stack_totals_are_highlighted():
     rows = highlight_highest_price_rows([
-        RewardPriceRow(10, 20, "2.5", 2.5),
-        RewardPriceRow(30, 40, "8.2", 8.2),
-        RewardPriceRow(50, 60, "8.2", 8.2),
+        RewardPriceRow(10, 20, "2.5", 2.5, total_price=2.5),
+        RewardPriceRow(30, 40, "8.2", 8.2, total_price=8.2),
+        RewardPriceRow(50, 60, "8.2", 4.1, total_price=8.2),
     ])
 
     assert [row.highlighted for row in rows] == [False, True, True]
 
 
+def _display_rows(*stacks):
+    """Build display rows from ``(name, unit price in ex, quantity)`` stacks."""
+    return build_reward_display_rows(
+        [
+            RewardIdentity(index * 30, index * 30 + 20, name, name, True, quantity)
+            for index, (name, _price_ex, quantity) in enumerate(stacks)
+        ],
+        {name: _price(price_ex * 20) for name, price_ex, _quantity in stacks},
+        20,
+        vertical_offset=0,
+        vertical_scale=1,
+    )
+
+
+def test_a_row_shows_the_value_of_its_whole_stack():
+    rows = _display_rows(("Chaos Orb", 13, 2), ("Exalted Orb", 1, 1))
+
+    assert [row.text for row in rows] == ["26 ex", "1 ex"]
+    assert [row.unit_price for row in rows] == [13, 1]
+
+
+def test_a_cheap_stack_beats_a_dearer_single_item():
+    rows = _display_rows(("Dear Rune", 10, 1), ("Cheap Rune", 4, 3))
+
+    assert [row.text for row in rows] == ["10 ex", "12 ex"]
+    assert [row.highlighted for row in rows] == [False, True]
+
+
+def test_an_unknown_quantity_keeps_the_unit_label_and_never_wins():
+    rows = _display_rows(("Dear Rune", 50, None), ("Cheap Rune", 4, 3))
+
+    assert [row.text for row in rows] == ["50 ex/each", "12 ex"]
+    assert [row.highlighted for row in rows] == [False, True]
+
+
+def test_nothing_is_highlighted_when_no_total_is_known():
+    rows = _display_rows(("Dear Rune", 50, None), ("Cheap Rune", 4, None))
+
+    assert [row.highlighted for row in rows] == [False, False]
+
+
 def test_display_rows_scale_into_client_coordinates_and_name_the_unpriced():
     rows = build_reward_display_rows(
         [
-            RewardIdentity(10, 30, "Exalted Orb", "Exalted Orb", True),
-            RewardIdentity(40, 60, "Chaos Orb", "Chaos Orb", True),
+            RewardIdentity(10, 30, "Exalted Orb", "Exalted Orb", True, 1),
+            RewardIdentity(40, 60, "Chaos Orb", "Chaos Orb", True, 1),
         ],
         {"Exalted Orb": _price(100)},
         20,
@@ -182,7 +278,7 @@ def test_display_rows_scale_into_client_coordinates_and_name_the_unpriced():
     )
 
     assert rows == [
-        RewardPriceRow(25, 65, "5 ex/ea", 5, highlighted=True),
+        RewardPriceRow(25, 65, "5 ex", 5, highlighted=True, total_price=5),
         RewardPriceRow(
             85, 125, NO_PRICE_ROW_TEXT, None,
             show_currency_icon=False, status=ROW_STATUS_NO_PRICE,
@@ -192,7 +288,7 @@ def test_display_rows_scale_into_client_coordinates_and_name_the_unpriced():
 
 def test_rows_without_a_price_never_win_the_highlight():
     rows = highlight_highest_price_rows([
-        RewardPriceRow(10, 20, "2.5", 2.5),
+        RewardPriceRow(10, 20, "2.5", 2.5, total_price=2.5),
         RewardPriceRow(
             30, 40, NO_PRICE_ROW_TEXT, None, status=ROW_STATUS_NO_PRICE,
         ),
@@ -218,7 +314,7 @@ def test_only_bands_the_first_frame_saw_can_be_marked_unrecognized():
 
 def test_random_currency_is_never_priced_highlighted_or_given_an_icon():
     special = RewardIdentity(10, 30, "Random Currency", RANDOM_CURRENCY_REWARD_ID, True)
-    priced = RewardIdentity(40, 60, "Exalted Orb", "Exalted Orb", True)
+    priced = RewardIdentity(40, 60, "Exalted Orb", "Exalted Orb", True, 1)
 
     assert priceable_reward_identities([special, priced]) == [priced]
     with patch.object(
@@ -235,7 +331,7 @@ def test_random_currency_is_never_priced_highlighted_or_given_an_icon():
             25, 65, RANDOM_CURRENCY_MESSAGES[0], None,
             highlighted=False, show_currency_icon=False, status=ROW_STATUS_MESSAGE,
         ),
-        RewardPriceRow(85, 125, "5 ex/ea", 5, highlighted=True),
+        RewardPriceRow(85, 125, "5 ex", 5, highlighted=True, total_price=5),
     ]
 
 
@@ -304,11 +400,66 @@ def test_scan_prices_a_reward_confirmed_across_frames():
         _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
     )
 
-    assert result.rows == (RewardPriceRow(10, 30, "5 ex/ea", 5, highlighted=True),)
+    assert result.rows == (
+        RewardPriceRow(10, 30, "5 ex", 5, highlighted=True, total_price=5),
+    )
     assert result.stable_count == 1
     assert result.panel_right == 200
     assert result.capture_panel_width == 60
     assert result.bands == (RowBand(10, 30),)
+
+
+@pytest.mark.parametrize(
+    ("texts", "label"),
+    [
+        (["3x Exalted Orb"] * 3, "15 ex"),
+        (["3x Exalted Orb", "3x Exalted Orb", "8x Exalted Orb"], "5 ex/each"),
+        (["Exalted Orb"] * 3, "5 ex/each"),
+    ],
+)
+def test_scan_only_multiplies_by_a_quantity_the_frames_agree_on(texts, label):
+    controller, ocr = _controller(
+        [("Exalted Orb", "Exalted Orb", True)] * 3,
+        {"Exalted Orb": _price(100)},
+    )
+    ocr.recognize.return_value = texts
+
+    result = controller.scan(
+        _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+    )
+
+    assert [row.text for row in result.rows] == [label]
+
+
+@pytest.mark.parametrize(
+    ("name", "markers", "label"),
+    [
+        ("Divine Orb", ("lox", "IOX", "lox"), "50 ex"),
+        ("Chaos Orb", ("lox", "IOX", "lox"), "50 ex"),
+        ("Exalted Orb", ("lox", "IOX", "lox"), "5 ex/each"),
+        ("Divine Orb", ("lox", "lox", "1x"), "5 ex/each"),
+        ("Divine Orb", ("8x", "8x", "8x"), "5 ex/each"),
+        ("Divine Orb", ("10x", "10x", "10x"), "50 ex"),
+        ("Chaos Orb", ("10x", "10x", "10x"), "50 ex"),
+        ("Exalted Orb", ("10x", "10x", "10x"), "5 ex/each"),
+    ],
+)
+def test_scan_only_totals_stack_sizes_the_reward_is_offered_in(name, markers, label):
+    ocr = Mock()
+    ocr.recognize.return_value = [f"{marker} {name}" for marker in markers]
+    controller = ScanController(
+        ocr,
+        SafeRewardNameResolver(*load_reward_name_bundle()),
+        _StubPrices({name: _price(100)}),
+        lambda: "Test League",
+        Mock(return_value={}),
+    )
+
+    result = controller.scan(
+        _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
+    )
+
+    assert [row.text for row in result.rows] == [label]
 
 
 def test_scan_refuses_to_show_anything_when_no_name_is_safe():
@@ -358,7 +509,7 @@ def test_scan_marks_the_row_it_could_not_name_and_the_one_with_no_listing():
             ("Chaos Orb", "Chaos Orb", True),
         ])
     controller, ocr = _controller(resolutions, {"Exalted Orb": _price(100)})
-    ocr.recognize.return_value = ["card"] * 9
+    ocr.recognize.return_value = ["1x Exalted Orb", "card", "1x Chaos Orb"] * 3
     bands = (RowBand(10, 30), RowBand(40, 60), RowBand(70, 90))
     frames = [_frame(bands, (b"a", b"b", b"c")) for _ in range(3)]
 
@@ -367,7 +518,7 @@ def test_scan_marks_the_row_it_could_not_name_and_the_one_with_no_listing():
     )
 
     assert result.rows == (
-        RewardPriceRow(10, 30, "5 ex/ea", 5, highlighted=True),
+        RewardPriceRow(10, 30, "5 ex", 5, highlighted=True, total_price=5),
         RewardPriceRow(
             40, 60, UNRECOGNIZED_ROW_TEXT, None,
             show_currency_icon=False, status=ROW_STATUS_UNRECOGNIZED,

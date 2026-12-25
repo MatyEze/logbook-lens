@@ -14,6 +14,7 @@ from expedition_overlay.matching import (
     match_item_name,
     normalize_text,
     parse_quantity_ocr,
+    read_stack_quantity,
     reward_text_candidates,
     strip_quantity,
 )
@@ -63,6 +64,53 @@ def test_windows_quantity_misreads_are_parsed_and_removed(raw, quantity, item_te
 )
 def test_quantity_parser_does_not_use_non_leading_numbers(raw):
     assert parse_quantity_ocr(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "name", "quantity"),
+    [
+        ("2x Chaos Orb", "Chaos Orb", 2),
+        ("12x Chaos Orb", "Chaos Orb", 12),
+        ("lx Ward Rune", "Ward Rune", 1),
+        ("6 = A r t i f i c e r s E t c h e r", "Artificer's Etcher", 6),
+        ("noise 3x Chaos Orb", "Chaos Orb", 3),
+        ("noise\n3x Chaos Orb\nnoise", "Chaos Orb", 3),
+        ("2x Uncut Skill\nGem (Level 18)", "Uncut Skill Gem (Level 18)", 2),
+    ],
+)
+def test_stack_quantity_is_read_next_to_the_reward_name(raw, name, quantity):
+    assert read_stack_quantity(raw, name) == quantity
+
+
+@pytest.mark.parametrize(
+    ("raw", "name"),
+    [
+        ("Chaos Orb", "Chaos Orb"),
+        ("2 Chaos Orb", "Chaos Orb"),
+        ("Uncut Skill Gem (Level 18, ", "Uncut Skill Gem (Level 18)"),
+        ("1 2x Chaos Orb", "Chaos Orb"),
+        ("|2x Chaos Orb", "Chaos Orb"),
+        ("l 2x Chaos Orb", "Chaos Orb"),
+        ("1.5x Chaos Orb", "Chaos Orb"),
+        ("1, 2x Chaos Orb", "Chaos Orb"),
+        ("0x Chaos Orb", "Chaos Orb"),
+        ("2x Chaos Orb\n3x Chaos Orb", "Chaos Orb"),
+    ],
+)
+def test_an_absent_or_ambiguous_stack_quantity_is_unknown(raw, name):
+    assert read_stack_quantity(raw, name) is None
+
+
+@pytest.mark.parametrize("marker", ["lox", "IOX", "1 Ox", "1Ox", "l0x", "Iox"])
+def test_a_misread_ten_is_repaired_only_for_rewards_that_come_in_tens(marker):
+    assert read_stack_quantity(f"{marker} Divine Orb", "Divine Orb") == 10
+    assert read_stack_quantity(f"{marker} Chaos Orb", "Chaos Orb") == 10
+    assert read_stack_quantity(f"{marker} Exalted Orb", "Exalted Orb") is None
+
+
+@pytest.mark.parametrize("marker", ["1 lx", "lix", "ILx", "1 lox", "|lox", "ox"])
+def test_other_misreads_stay_unknown_even_for_rewards_that_come_in_tens(marker):
+    assert read_stack_quantity(f"{marker} Divine Orb", "Divine Orb") is None
 
 
 def test_reward_text_candidates_prioritizes_the_quantity_anchored_name():

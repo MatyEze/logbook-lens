@@ -289,7 +289,7 @@ def test_a_missing_region_is_reported_without_pretending_to_know_where(
 def test_prices_replace_whatever_status_was_on_screen(tray_app):
     shell, overlay, _ = tray_app
     result = ScanResult(
-        rows=(RewardPriceRow(10, 30, "5.5 ex/ea", 5.5),),
+        rows=(RewardPriceRow(10, 30, "5.5 ex/each", 5.5),),
         stable_count=1,
         source_width=200,
         source_height=150,
