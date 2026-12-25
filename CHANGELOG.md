@@ -6,6 +6,26 @@ extracts that section and hands it to Velopack as the release notes, so this
 text is what users read on the GitHub release page and what the build refuses
 to ship without.
 
+## 0.4.1 - 2026-12-25
+
+### Fixed
+
+- **The green row is the most valuable one again.** A row marked `ex/each`
+  was never highlighted, so a cheaper total could win. Such a row holds at
+  least one unit, so it now competes with its unit price. It may still be
+  worth more than shown.
+- **Fewer `ex/each` rows.** Stack sizes that Windows misread in the game's
+  font, mostly `1x`, are recognised more often.
+- **No inflated totals.** A stack size above 1 is confirmed with a second
+  read before it multiplies a price. This adds a fraction of a second to
+  scans that contain stacks.
+
+### Upgrading
+
+Installed copies update themselves on the next start, or within two hours
+through the **Update to v0.4.1 and restart** entry in the tray menu. You can
+also press **Check for updates** in Settings.
+
 ## 0.4.0 - 2026-12-25
 
 ### What's new
