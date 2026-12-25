@@ -52,6 +52,9 @@ EXPEDITION_STACK_SIZES = frozenset({1, 2, 3, 4, 5, 6, 10})
 STACK_OF_TEN_REWARDS = frozenset({"Divine Orb", "Chaos Orb"})
 #: Windows OCR reads of ``10x`` such as ``lox``, ``IOX`` and ``1 Ox``.
 _MISREAD_TEN_MARKER = re.compile(r"(?<![a-z0-9|])[1li] ?[o0]x", re.IGNORECASE)
+#: Windows OCR read of ``1x`` in the game font.  The adaptive retry images can
+#: also read ``3x`` this way, which only ever turns a confirmation down.
+_MISREAD_ONE_MARKER = re.compile(r"(?<![A-Za-z0-9|])ix(?=\s)")
 #: How closely the text after a marker must read like the confirmed reward name.
 _QUANTITY_NAME_SCORE = 0.72
 _LEVEL_NUMBER = re.compile(r"level(\d+)")
@@ -116,7 +119,11 @@ def read_stack_quantity(text: str, name: str) -> int | None:
     find a name: the marker must sit directly before the name, nothing around it
     may look like another digit, and every marker in the text must agree.
     A misread ``10x`` is only repaired for rewards that come in tens.
+
+    Only the marker's own line is searched for a lost digit: the rune icons on
+    the left of a card come back as a separate line of noise such as ``119]``.
     """
+    text = _MISREAD_ONE_MARKER.sub("1x", text)
     if name in STACK_OF_TEN_REWARDS:
         text = _MISREAD_TEN_MARKER.sub("10x", text)
     name_key = candidate_key(name)
@@ -131,6 +138,7 @@ def read_stack_quantity(text: str, name: str) -> int | None:
             continue
         count = match.group("count")
         preceding = text[: match.start("count" if count else "one")]
+        preceding = preceding.rpartition("\n")[2]
         if (
             _POSSIBLE_LOST_DIGIT.search(preceding.rstrip(" \t\r\n'\"’·,."))
             or following[:1].isdigit()

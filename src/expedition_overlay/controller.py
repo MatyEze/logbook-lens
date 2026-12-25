@@ -246,6 +246,67 @@ def retry_unresolved_identities(
     return recovered, len(groups), raw_texts
 
 
+def confirm_stack_quantities(
+    prepared: Sequence["PreparedOcrFrame"],
+    frames: list[list[RewardIdentity]],
+    stable: dict[int, RewardIdentity],
+    ocr: "WindowsOcrServer",
+    prepare_retries: Callable[
+        ["PreparedOcrFrame", Sequence[int]], dict[int, tuple[bytes, ...]]
+    ],
+) -> tuple[dict[int, RewardIdentity], int, int]:
+    """Re-read every quantity above one before it may multiply a price.
+
+    The frames of a still panel are nearly identical, so they can all repeat the
+    same misread; the alternate preprocessings are the independent opinion. At
+    least one of them must read the same quantity and none may read another.
+    Otherwise the quantity becomes unknown, never a different number.
+
+    Returns the updated rows with the confirmed and the attempted counts.
+    """
+    rows_by_frame: dict[int, list[int]] = {}
+    for row_index, row in stable.items():
+        if (
+            row.quantity is None
+            or row.quantity <= 1
+            or row.price_name == RANDOM_CURRENCY_REWARD_ID
+        ):
+            continue
+        frame_index = next(
+            index for index, frame in enumerate(frames)
+            if row_index < len(frame)
+            and frame[row_index].price_name == row.price_name
+            and frame[row_index].quantity == row.quantity
+        )
+        rows_by_frame.setdefault(frame_index, []).append(row_index)
+
+    requests: list[bytes] = []
+    groups: list[tuple[int, int]] = []
+    for frame_index, row_indices in rows_by_frame.items():
+        images_by_row = prepare_retries(prepared[frame_index], row_indices)
+        for row_index in row_indices:
+            images = images_by_row.get(row_index, ())
+            groups.append((row_index, len(images)))
+            requests.extend(images)
+    raw_texts = ocr.recognize(requests) if requests else []
+
+    result = dict(stable)
+    confirmed = 0
+    offset = 0
+    for row_index, image_count in groups:
+        row = stable[row_index]
+        readings = {
+            read_stack_quantity(raw_text, row.display_name)
+            for raw_text in raw_texts[offset : offset + image_count]
+        } - {None}
+        offset += image_count
+        if readings == {row.quantity}:
+            confirmed += 1
+        else:
+            result[row_index] = replace(row, quantity=None)
+    return result, confirmed, len(groups)
+
+
 def format_exalted_price(value: float, *, per_unit: bool) -> str:
     """Format a price with a precision that suits its magnitude.
 
@@ -262,32 +323,24 @@ def format_exalted_price(value: float, *, per_unit: bool) -> str:
     return f"{amount} ex/each" if per_unit else f"{amount} ex"
 
 
-def highlight_highest_price_rows(rows: list[RewardPriceRow]) -> list[RewardPriceRow]:
-    """Mark every row that ties for the highest stack total.
+def _known_value(row: RewardPriceRow) -> float | None:
+    """Return the least a priced row is worth, or ``None`` without a price.
 
-    A row whose stack size is unknown has no total to compare, so it never
-    takes part.
+    A row of unknown stack size holds at least one unit, so its unit price is a
+    lower bound of its total.
     """
-    if not rows:
-        return []
-    totals = [
-        row.total_price
-        for row in rows
-        if row.total_price is not None and row.status == ROW_STATUS_PRICED
-    ]
-    if not totals:
-        return [replace(row, highlighted=False) for row in rows]
-    highest_total = max(totals)
+    if row.status != ROW_STATUS_PRICED:
+        return None
+    return row.unit_price if row.total_price is None else row.total_price
+
+
+def highlight_highest_price_rows(rows: list[RewardPriceRow]) -> list[RewardPriceRow]:
+    """Mark every row that ties for the highest known value."""
+    values = [_known_value(row) for row in rows]
+    highest = max((value for value in values if value is not None), default=None)
     return [
-        replace(
-            row,
-            highlighted=(
-                row.status == ROW_STATUS_PRICED
-                and row.total_price is not None
-                and row.total_price == highest_total
-            ),
-        )
-        for row in rows
+        replace(row, highlighted=value is not None and value == highest)
+        for row, value in zip(rows, values)
     ]
 
 
@@ -433,7 +486,12 @@ class ScanController:
         if attempted:
             steps.append(f"Retry pass recovered {recovered}/{attempted} rows")
 
-        by_index = stable_identities_by_index(frames)
+        by_index, confirmed, checked = confirm_stack_quantities(
+            prepared, frames, stable_identities_by_index(frames),
+            self._ocr, self._prepare_retries,
+        )
+        if checked:
+            steps.append(f"Stack sizes confirmed: {confirmed}/{checked}")
         recognized = {
             index for index, row in by_index.items() if row.price_name
         }

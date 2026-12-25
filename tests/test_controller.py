@@ -17,6 +17,7 @@ from expedition_overlay.controller import (
     ScanController,
     ScanError,
     build_reward_display_rows,
+    confirm_stack_quantities,
     format_exalted_price,
     highlight_highest_price_rows,
     priceable_reward_identities,
@@ -202,6 +203,72 @@ def test_retry_skips_a_row_that_is_already_stable():
     ocr.recognize.assert_not_called()
 
 
+# -- stack size confirmation ------------------------------------------------
+
+
+def _confirm(quantity, retry_texts, name="Chaos Orb"):
+    """Confirm one stable row and return its quantity and the OCR mock."""
+    frames = [[_stack(quantity, name)] for _ in range(3)]
+    ocr = Mock()
+    ocr.recognize.return_value = retry_texts
+    images = tuple(b"variant" for _ in retry_texts)
+    rows, _confirmed, _checked = confirm_stack_quantities(
+        [_frame((RowBand(10, 30),), (b"row",)) for _ in range(3)],
+        frames,
+        {0: _stack(quantity, name)},
+        ocr,
+        Mock(return_value={0: images}),
+    )
+    assert rows[0].price_name == name, "only the quantity can be withdrawn"
+    return rows[0].quantity, ocr
+
+
+@pytest.mark.parametrize(
+    ("retry_texts", "expected"),
+    [
+        (["3x Chaos Orb"] * 3, 3),
+        (["jx Chaos Orb", "3x Chaos Orb", "jx Chaos Orb"], 3),
+        (["jx Chaos Orb", "jx Chaos Orb", "Chaos Orb"], None),
+        (["3x Chaos Orb", "3x Chaos Orb", "lx Chaos Orb"], None),
+        (["lx Chaos Orb", "ix Chaos Orb", "lx Chaos Orb"], None),
+        ([], None),
+    ],
+)
+def test_a_stack_needs_one_agreeing_retry_and_none_that_disagrees(retry_texts, expected):
+    assert _confirm(3, retry_texts)[0] == expected
+
+
+def test_a_misread_ten_counts_as_a_confirmation_of_ten():
+    assert _confirm(10, ["lox Divine Orb", "Divine Orb"], "Divine Orb")[0] == 10
+    assert _confirm(10, ["lox Divine Orb", "1x Divine Orb"], "Divine Orb")[0] is None
+
+
+@pytest.mark.parametrize("quantity", [1, None])
+def test_a_single_or_unknown_quantity_costs_no_extra_ocr(quantity):
+    confirmed, ocr = _confirm(quantity, ["3x Chaos Orb"])
+
+    assert confirmed == quantity
+    ocr.recognize.assert_not_called()
+
+
+def test_all_stacks_are_confirmed_in_one_ocr_call_against_their_own_images():
+    bands = (RowBand(10, 30), RowBand(40, 60), RowBand(70, 90))
+    prepared = [_frame(bands, (b"a", b"b", b"c")) for _ in range(3)]
+    row = [_stack(3), _stack(1, "Regal Orb"), _stack(2, "Exalted Orb")]
+    ocr = Mock()
+    ocr.recognize.return_value = ["3x Chaos Orb", "1x Exalted Orb"]
+    prepare_retries = Mock(return_value={0: (b"first",), 2: (b"third",)})
+
+    rows, confirmed, checked = confirm_stack_quantities(
+        prepared, [row, row, row], dict(enumerate(row)), ocr, prepare_retries,
+    )
+
+    prepare_retries.assert_called_once_with(prepared[0], [0, 2])
+    ocr.recognize.assert_called_once_with([b"first", b"third"])
+    assert [rows[index].quantity for index in range(3)] == [3, 1, None]
+    assert (confirmed, checked) == (1, 2)
+
+
 # -- display rows -----------------------------------------------------------
 
 
@@ -252,17 +319,31 @@ def test_a_cheap_stack_beats_a_dearer_single_item():
     assert [row.highlighted for row in rows] == [False, True]
 
 
-def test_an_unknown_quantity_keeps_the_unit_label_and_never_wins():
-    rows = _display_rows(("Dear Rune", 50, None), ("Cheap Rune", 4, 3))
+def test_an_unknown_quantity_is_ranked_by_the_one_unit_it_surely_holds():
+    rows = _display_rows(
+        ("Orb of Alchemy", 1.1, 3), ("Exalted Orb", 1, 3), ("Lesser Ward Rune", 7.1, None),
+    )
 
-    assert [row.text for row in rows] == ["50 ex/each", "12 ex"]
+    assert [row.text for row in rows] == ["3.3 ex", "3 ex", "7.1 ex/each"]
+    assert [row.highlighted for row in rows] == [False, False, True]
+
+
+def test_a_known_total_beats_a_lower_unit_price_of_unknown_quantity():
+    rows = _display_rows(("Dear Rune", 10, None), ("Cheap Rune", 4, 3))
+
     assert [row.highlighted for row in rows] == [False, True]
 
 
-def test_nothing_is_highlighted_when_no_total_is_known():
+def test_a_known_total_and_an_unknown_quantity_can_tie():
+    rows = _display_rows(("Dear Rune", 12, None), ("Cheap Rune", 4, 3))
+
+    assert [row.highlighted for row in rows] == [True, True]
+
+
+def test_unit_prices_are_ranked_when_no_total_is_known():
     rows = _display_rows(("Dear Rune", 50, None), ("Cheap Rune", 4, None))
 
-    assert [row.highlighted for row in rows] == [False, False]
+    assert [row.highlighted for row in rows] == [True, False]
 
 
 def test_display_rows_scale_into_client_coordinates_and_name_the_unpriced():
@@ -410,19 +491,24 @@ def test_scan_prices_a_reward_confirmed_across_frames():
 
 
 @pytest.mark.parametrize(
-    ("texts", "label"),
+    ("texts", "retry_text", "label"),
     [
-        (["3x Exalted Orb"] * 3, "15 ex"),
-        (["3x Exalted Orb", "3x Exalted Orb", "8x Exalted Orb"], "5 ex/each"),
-        (["Exalted Orb"] * 3, "5 ex/each"),
+        (["3x Exalted Orb"] * 3, "3x Exalted Orb", "15 ex"),
+        (["3x Exalted Orb"] * 3, "lx Exalted Orb", "5 ex/each"),
+        (["3x Exalted Orb"] * 2 + ["8x Exalted Orb"], "3x Exalted Orb", "5 ex/each"),
+        (["Exalted Orb"] * 3, "3x Exalted Orb", "5 ex/each"),
+        (["1x Exalted Orb"] * 3, "3x Exalted Orb", "5 ex"),
     ],
 )
-def test_scan_only_multiplies_by_a_quantity_the_frames_agree_on(texts, label):
+def test_scan_only_multiplies_by_an_agreed_and_confirmed_quantity(
+    texts, retry_text, label,
+):
     controller, ocr = _controller(
         [("Exalted Orb", "Exalted Orb", True)] * 3,
         {"Exalted Orb": _price(100)},
     )
-    ocr.recognize.return_value = texts
+    ocr.recognize.side_effect = [texts, [retry_text]]
+    controller._prepare_retries.return_value = {0: (b"variant",)}
 
     result = controller.scan(
         _three_frames(), vertical_offset=0, vertical_scale=1, panel_right=200,
@@ -446,13 +532,14 @@ def test_scan_only_multiplies_by_a_quantity_the_frames_agree_on(texts, label):
 )
 def test_scan_only_totals_stack_sizes_the_reward_is_offered_in(name, markers, label):
     ocr = Mock()
-    ocr.recognize.return_value = [f"{marker} {name}" for marker in markers]
+    # The retry images read the row exactly as the frames did.
+    ocr.recognize.side_effect = [[f"{marker} {name}" for marker in markers]] * 2
     controller = ScanController(
         ocr,
         SafeRewardNameResolver(*load_reward_name_bundle()),
         _StubPrices({name: _price(100)}),
         lambda: "Test League",
-        Mock(return_value={}),
+        Mock(return_value={0: (b"adaptive", b"larger", b"masked")}),
     )
 
     result = controller.scan(

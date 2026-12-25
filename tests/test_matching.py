@@ -75,6 +75,9 @@ def test_quantity_parser_does_not_use_non_leading_numbers(raw):
         ("6 = A r t i f i c e r s E t c h e r", "Artificer's Etcher", 6),
         ("noise 3x Chaos Orb", "Chaos Orb", 3),
         ("noise\n3x Chaos Orb\nnoise", "Chaos Orb", 3),
+        ("ix Lesser Ward Rune", "Lesser Ward Rune", 1),
+        ("I\nlx Lesser Ward Rune", "Lesser Ward Rune", 1),
+        ("11+119]\n3x Orb of Alchemy I", "Orb of Alchemy", 3),
         ("2x Uncut Skill\nGem (Level 18)", "Uncut Skill Gem (Level 18)", 2),
     ],
 )
@@ -94,6 +97,11 @@ def test_stack_quantity_is_read_next_to_the_reward_name(raw, name, quantity):
         ("1.5x Chaos Orb", "Chaos Orb"),
         ("1, 2x Chaos Orb", "Chaos Orb"),
         ("0x Chaos Orb", "Chaos Orb"),
+        ("1\n0x Chaos Orb", "Chaos Orb"),
+        ("1 ix Chaos Orb", "Chaos Orb"),
+        ("tx Lesser Ward Rune", "Lesser Ward Rune"),
+        ("nx Lesser Ward Rune", "Lesser Ward Rune"),
+        ("Ilk\nLesser Ward Rune", "Lesser Ward Rune"),
         ("2x Chaos Orb\n3x Chaos Orb", "Chaos Orb"),
     ],
 )

@@ -26,9 +26,9 @@ plate per row. The overlay disappears on its own when you close the window.
 
 Prices are shown in Exalted Orbs for the whole stack, so a `2x` row at 13 ex
 each reads `26 ex`. When the stack size could not be read reliably, the row
-shows the price of one unit instead, marked `ex/each`. The row with the highest
-stack total is highlighted in green; `ex/each` rows are left out of that
-comparison, so check them yourself.
+shows the price of one unit instead, marked `ex/each`, and may be worth more
+than shown. The row with the highest value shown is highlighted in green, with
+an `ex/each` row counted as a single unit.
 
 ## Installing a release
 
@@ -172,7 +172,9 @@ is worse than a missing one.
    that read the same number next to the name and none that read another;
    otherwise it stays unknown and the row keeps its `ex/each` price. Sizes the
    panel never offers are rejected. A `10x`, even garbled as `lox`, is accepted
-   only for Divine Orb and Chaos Orb, the rewards that come in tens.
+   only for Divine Orb and Chaos Orb, the rewards that come in tens. Any size
+   above one is then read again from the alternative preprocessings: at least
+   one must agree and none may read another number.
 6. Confirmed names are priced against the poe.ninja PoE2 Currency Exchange
    overview (categories: Currency, Expedition, UncutGems, Runes, Verisium, Ritual),
    cached for 31 minutes, converted to Exalted Orbs per unit and multiplied by
