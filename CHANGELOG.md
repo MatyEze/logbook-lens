@@ -6,6 +6,31 @@ extracts that section and hands it to Velopack as the release notes, so this
 text is what users read on the GitHub release page and what the build refuses
 to ship without.
 
+## 0.4.0 - 2026-12-25
+
+### What's new
+
+- **Stack totals instead of unit prices.** A row now shows what the whole
+  stack is worth: `2x Chaos Orb` at 13 ex each reads `26 ex`. The green
+  highlight goes to the highest total.
+- **An honest fallback.** When the stack size could not be read reliably, the
+  row keeps the unit price and says so: `13 ex/each`. Those rows are never
+  highlighted, so compare them yourself.
+- **Stacks of ten.** Divine Orb and Chaos Orb are the only rewards that come
+  in tens, so a `10x` that Windows misreads in front of them still counts as
+  ten.
+
+### Fixed
+
+- The four Sagas (Vorana's, Medved's, Olroth's and Uhtred's) were marked
+  *No poe.ninja price*. They are priced now.
+
+### Upgrading
+
+Installed copies update themselves on the next start, or within two hours
+through the **Update to v0.4.0 and restart** entry in the tray menu. You can
+also press **Check for updates** in Settings.
+
 ## 0.3.0 - 2026-12-25
 
 ### What's new
