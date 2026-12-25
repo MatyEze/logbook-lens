@@ -28,8 +28,9 @@ REQUEST_TIMEOUT_SECONDS = 30
 USER_AGENT = f"{APP_ID}/{__version__} (+{UPDATE_REPO_URL})"
 
 #: poe.ninja exchange categories that can contain an Expedition reward.
+#: "Ritual" is here because poe.ninja lists the four Sagas under it.
 EXPEDITION_REWARD_TYPES: tuple[str, ...] = (
-    "Currency", "Expedition", "UncutGems", "Runes", "Verisium",
+    "Currency", "Expedition", "UncutGems", "Runes", "Verisium", "Ritual",
 )
 
 _OVERVIEW_SLUG_BY_TYPE = {

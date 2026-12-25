@@ -156,6 +156,18 @@ def test_lookup_searches_every_category_and_reports_the_exalted_rate():
     assert service.exalted_chaos_rate(LEAGUE) == 5
 
 
+def test_lookup_prices_a_saga_that_poe_ninja_lists_under_ritual():
+    payloads = {"Ritual": _payload(("Vorana's Saga", 12, 0.08))}
+    service = ExpeditionPriceService(
+        fetcher=lambda _league, type_name: payloads.get(type_name, _empty_payload()),
+    )
+
+    prices = service.lookup_rewards(("Vorana's Saga",), LEAGUE)
+
+    assert prices["Vorana's Saga"].chaos == 12
+    assert prices["Vorana's Saga"].source_type == "Ritual"
+
+
 def test_lookup_skips_a_failing_category_instead_of_failing_the_scan():
     def fetcher(_league, type_name):
         if type_name == "Currency":
