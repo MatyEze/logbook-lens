@@ -7,7 +7,7 @@ development case, which is exactly what a test run is.
 
 import pytest
 
-from expedition_overlay.updater import AppUpdater, UpdateCheckResult
+from expedition_overlay.updater import AppUpdater, UpdateCheckError, UpdateCheckResult
 from expedition_overlay.version import APP_ID, __version__
 
 
@@ -107,11 +107,28 @@ def test_no_pending_release_is_reported_as_no_result():
     assert updater_for(manager).check() is None
 
 
-def test_a_failing_check_is_swallowed_and_reported_as_no_result():
-    manager = FakeManager(raises=OSError("the network is down"))
-    updater = updater_for(manager)
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        # The shapes velopack 1.2.0 really raises.
+        (
+            RuntimeError("Network error: Http error: http status: 403"),
+            "Network error: Http error: http status: 403",
+        ),
+        (
+            RuntimeError("Json error: expected value\n\nCaused by:\n    expected value"),
+            "Json error: expected value",
+        ),
+        (RuntimeError(), "RuntimeError"),
+    ],
+)
+def test_a_failing_check_is_told_apart_from_no_release(error, reason):
+    updater = updater_for(FakeManager(raises=error))
 
-    assert updater.check() is None
+    with pytest.raises(UpdateCheckError) as failure:
+        updater.check()
+
+    assert str(failure.value) == reason
     assert updater.available is True, "a failed check must not disable the updater"
 
 

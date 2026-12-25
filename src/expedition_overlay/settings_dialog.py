@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from dataclasses import replace
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -12,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -22,6 +25,7 @@ from PySide6.QtWidgets import (
 from .config import AppConfig, OverlayStyle
 from .hotkeys import MODIFIER_ALIASES, format_hotkey
 from .ocr import DEFAULT_OCR_LANGUAGE
+from .pricing import league_has_ended
 from .version import APP_NAME, __version__
 
 # Latin-script tags Windows ships an OCR pack for; any installed tag can be
@@ -29,6 +33,8 @@ from .version import APP_NAME, __version__
 SUGGESTED_OCR_LANGUAGES = (
     "en-US", "en-GB", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-BR", "pl-PL",
 )
+
+CUSTOM_LEAGUE_LABEL = "Custom\u2026"
 
 
 class HotkeyEdit(QLineEdit):
@@ -65,6 +71,26 @@ class HotkeyEdit(QLineEdit):
         return name
 
 
+class _LeagueRelay(QObject):
+    """Carry the fetched leagues from the worker thread to the UI thread.
+
+    The worker holds this relay and never the dialog, so a slow answer can
+    neither keep a closed dialog alive nor reach one that is already gone.
+    """
+
+    loaded = Signal(object)
+
+    def start(self, load_leagues: Callable[[], tuple[str, ...]]) -> None:
+        threading.Thread(target=self._run, args=(load_leagues,), daemon=True).start()
+
+    def _run(self, load_leagues: Callable[[], tuple[str, ...]]) -> None:
+        try:
+            leagues = load_leagues()
+        except Exception:  # noqa: BLE001 - without a list the dialog stays usable
+            return
+        self.loaded.emit(leagues)
+
+
 class SettingsDialog(QDialog):
     """Edit the stored configuration; the caller decides when to persist it."""
 
@@ -73,9 +99,11 @@ class SettingsDialog(QDialog):
         config: AppConfig,
         parent=None,
         *,
+        load_leagues: Callable[[], tuple[str, ...]] | None = None,
         on_set_region=None,
         version: str | None = None,
         on_update=None,
+        on_check_update=None,
         pending_update_version: str | None = None,
     ):
         super().__init__(parent)
@@ -85,12 +113,38 @@ class SettingsDialog(QDialog):
 
         root = QVBoxLayout(self)
         form = QFormLayout()
+        # Attached before it is filled: a row made visible without a parent
+        # would open as its own window.
+        root.addLayout(form)
 
         self.version_label = QLabel(version or __version__)
         form.addRow("Version:", self.version_label)
 
-        self.league_edit = QLineEdit(config.league)
-        form.addRow("League:", self.league_edit)
+        # Each entry carries the plain league name as its data; the custom
+        # entry, always the last one, carries none.
+        self.league_combo = QComboBox()
+        if not config.league_custom:
+            self.league_combo.addItem(config.league, config.league)
+        self.league_combo.addItem(CUSTOM_LEAGUE_LABEL)
+        form.addRow("League:", self.league_combo)
+        self.custom_league_edit = QLineEdit(
+            config.league if config.league_custom else "",
+        )
+        self.custom_league_edit.setPlaceholderText("League name")
+        form.addRow("Custom league:", self.custom_league_edit)
+        self.league_hint = QLabel(
+            "This league has ended: its prices are frozen. Choose another one.",
+        )
+        self.league_hint.setWordWrap(True)
+        form.addRow("", self.league_hint)
+        self._form = form
+        self._ended_league: str | None = None
+        self.league_combo.currentIndexChanged.connect(self._update_league_rows)
+        self._update_league_rows()
+        if load_leagues is not None:
+            self._league_relay = _LeagueRelay()
+            self._league_relay.loaded.connect(self._add_leagues)
+            self._league_relay.start(load_leagues)
 
         self.language_combo = QComboBox()
         self.language_combo.setEditable(True)
@@ -111,7 +165,6 @@ class SettingsDialog(QDialog):
         self.font_spin.setRange(8, 48)
         self.font_spin.setValue(config.overlay.font_size)
         form.addRow("Overlay font size:", self.font_spin)
-        root.addLayout(form)
 
         self.region_label = QLabel(self._region_text(config))
         root.addWidget(self.region_label)
@@ -122,19 +175,28 @@ class SettingsDialog(QDialog):
 
         # Updates are reported, never edited, so they stay out of settings().
         self.update_button: QPushButton | None = None
+        self.check_button: QPushButton | None = None
+        self._pending_update_version = pending_update_version
+        self._checking = False
+        self._restarting = False
         self.update_label = QLabel(
             self._update_text(on_update, pending_update_version),
         )
+        self.update_label.setWordWrap(True)
         root.addWidget(self.update_label)
         if on_update is not None:
-            self.update_button = QPushButton(
-                "Update to v{0} and restart".format(pending_update_version)
-                if pending_update_version
-                else "Update and restart"
-            )
-            self.update_button.setEnabled(pending_update_version is not None)
+            update_row = QHBoxLayout()
+            self.update_button = QPushButton()
+            self._refresh_update_button()
             self.update_button.clicked.connect(lambda: self._apply_update(on_update))
-            root.addWidget(self.update_button)
+            update_row.addWidget(self.update_button)
+            if on_check_update is not None:
+                self.check_button = QPushButton("Check for updates")
+                self.check_button.clicked.connect(
+                    lambda: self._check_update(on_check_update),
+                )
+                update_row.addWidget(self.check_button)
+            root.addLayout(update_row)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.Save | QDialogButtonBox.Cancel, parent=self,
@@ -145,9 +207,11 @@ class SettingsDialog(QDialog):
 
     def settings(self) -> AppConfig:
         """Return the edited configuration."""
+        league, league_custom = self._selected_league()
         return replace(
             self._config,
-            league=self.league_edit.text().strip() or self._config.league,
+            league=league,
+            league_custom=league_custom,
             ocr_language=(
                 self.language_combo.currentText().strip() or DEFAULT_OCR_LANGUAGE
             ),
@@ -158,6 +222,51 @@ class SettingsDialog(QDialog):
             ),
         )
 
+    @Slot(object)
+    def _add_leagues(self, leagues: tuple[str, ...]) -> None:
+        """List the live leagues in their own order around the current choice.
+
+        Inserting instead of rebuilding keeps whatever is selected selected.
+        """
+        position = 0
+        for league in leagues:
+            index = self.league_combo.findText(league, Qt.MatchFixedString)
+            if index < 0:
+                index = position
+                self.league_combo.insertItem(index, league, league)
+            position = index + 1
+        # An ended league stays selected: saving an unrelated setting must not
+        # change the league behind the user's back.
+        configured = self._config.league
+        if league_has_ended(configured, leagues, custom=self._config.league_custom):
+            self._ended_league = configured
+            self.league_combo.setItemText(
+                self.league_combo.findData(configured), f"{configured} (ended)",
+            )
+            self._update_league_rows()
+
+    def _custom_league_selected(self) -> bool:
+        return self.league_combo.currentIndex() == self.league_combo.count() - 1
+
+    def _selected_league(self) -> tuple[str, bool]:
+        """Return the chosen league and whether it was typed by hand."""
+        if not self._custom_league_selected():
+            return self.league_combo.currentData(), False
+        typed = self.custom_league_edit.text().strip()
+        if typed:
+            return typed, True
+        return self._config.league, self._config.league_custom
+
+    def _update_league_rows(self) -> None:
+        self._form.setRowVisible(
+            self.custom_league_edit, self._custom_league_selected(),
+        )
+        self._form.setRowVisible(
+            self.league_hint,
+            self._ended_league is not None
+            and self.league_combo.currentData() == self._ended_league,
+        )
+
     @staticmethod
     def _update_text(on_update, pending_update_version: str | None) -> str:
         if on_update is None:
@@ -166,8 +275,56 @@ class SettingsDialog(QDialog):
             return f"Version {pending_update_version} is downloaded and ready."
         return "No update is pending. New releases are checked every two hours."
 
+    def _refresh_update_button(self) -> None:
+        version = self._pending_update_version
+        self.update_button.setText(
+            f"Update to v{version} and restart" if version else "Update and restart"
+        )
+        self.update_button.setEnabled(version is not None)
+
+    def _check_update(self, on_check_update) -> None:
+        """Ask the caller for a check; show_update_check() gets the answer."""
+        self._checking = True
+        self.check_button.setEnabled(False)
+        self.update_label.setText("Checking for updates...")
+        on_check_update()
+
+    @Slot(object, str)
+    def show_update_check(self, version: str | None, error: str) -> None:
+        """Show how a check ended.
+
+        A background check only speaks up when it found a release; an empty or
+        failed one is shown only to a user who asked for it.
+        """
+        if self.update_button is None or self._restarting:
+            return
+        if version is None and not self._checking:
+            return
+        self._checking = False
+        if self.check_button is not None:
+            self.check_button.setEnabled(True)
+        if version is not None:
+            self._pending_update_version = version
+            self._refresh_update_button()
+        # A release that is already downloaded stays installable whatever a
+        # later check says.
+        pending = self._pending_update_version
+        if error:
+            self.update_label.setText(error)
+        elif pending:
+            self.update_label.setText(
+                f"Version {pending} is downloaded and ready.",
+            )
+        else:
+            self.update_label.setText(
+                f"Version {self.version_label.text()} is up to date.",
+            )
+
     def _apply_update(self, on_update) -> None:
         """Hand the restart to the caller and stop inviting a second click."""
+        self._restarting = True
+        if self.check_button is not None:
+            self.check_button.setEnabled(False)
         if self.update_button is not None:
             self.update_button.setEnabled(False)
             self.update_button.setText("Restarting...")

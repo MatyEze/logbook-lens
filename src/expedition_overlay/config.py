@@ -15,7 +15,7 @@ APP_DIR_NAME = "logbook-lens"
 CONFIG_FILE_NAME = "config.json"
 
 DEFAULT_HOTKEY = "alt+e"
-DEFAULT_LEAGUE = "Forbidden Rites"
+DEFAULT_LEAGUE = "Standard"
 DEFAULT_OCR_LANGUAGE = "en-US"
 DEFAULT_OVERLAY_OPACITY = 0.75
 DEFAULT_OVERLAY_FONT_SIZE = 14
@@ -44,6 +44,8 @@ class AppConfig:
 
     hotkey: str = DEFAULT_HOTKEY
     league: str = DEFAULT_LEAGUE
+    # Typed by hand rather than picked from poe.ninja's list of live leagues.
+    league_custom: bool = False
     ocr_language: str = DEFAULT_OCR_LANGUAGE
     region: dict[str, float] | None = None
     ocr_helper_path: str | None = None
@@ -61,6 +63,7 @@ class AppConfig:
         return cls(
             hotkey=_text(payload.get("hotkey"), DEFAULT_HOTKEY),
             league=_text(payload.get("league"), DEFAULT_LEAGUE),
+            league_custom=payload.get("league_custom") is True,
             ocr_language=_text(payload.get("ocr_language"), DEFAULT_OCR_LANGUAGE),
             region=_region(payload.get("region")),
             ocr_helper_path=_optional_text(payload.get("ocr_helper_path")),
@@ -114,13 +117,38 @@ def load_config(path: Path | None = None) -> AppConfig:
     return AppConfig.from_dict(payload)
 
 
-def save_config(config: AppConfig, path: Path | None = None) -> Path:
-    """Write the settings atomically so a crash cannot truncate the file."""
+def league_is_unset(path: Path | None = None) -> bool:
+    """Tell a first run apart from a stored league that equals the default.
+
+    An unreadable file is not a first run: treating it as one would overwrite
+    settings the user could still repair by hand.
+    """
+    source = path or default_config_path()
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and not _text(payload.get("league"), "")
+
+
+def save_config(
+    config: AppConfig, path: Path | None = None, *, omit_league: bool = False,
+) -> Path:
+    """Write the settings atomically so a crash cannot truncate the file.
+
+    ``omit_league`` keeps a league nobody chose out of the file, so the next
+    start still knows it has to be resolved.
+    """
     target = path or default_config_path()
+    payload = config.to_dict()
+    if omit_league:
+        del payload["league"]
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(".tmp")
     temporary.write_text(
-        json.dumps(config.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     temporary.replace(target)

@@ -47,6 +47,7 @@ to use it, so you are never a version behind mid-session. While it runs it
 re-checks every two hours, and this time only tells you: a **Update to
 vX.Y.Z and restart** entry appears in the tray menu and a matching button
 appears in **Settings...**, and nothing happens until you click one of them.
+**Check for updates**, next to that button, runs the same check right away.
 Windows hides tray notifications while a game is fullscreen, which is exactly
 why the menu entry exists. The portable build updates the same way, in place.
 
@@ -105,7 +106,11 @@ It runs in the system tray. Its menu has **Scan now**, **Set region**,
    Include the left and right edges of the cards, the top of the first card,
    and the empty space down to the inside bottom of the panel. Leave the panel
    title and its outer frame out. Press <kbd>Enter</kbd> to confirm.
-3. Tray menu > **Settings...** and set your league.
+3. Tray menu > **Settings...** and check the league. A first run picks
+   the current challenge league; the list holds every league poe.ninja tracks
+   right now, and **Custom…** lets you type any other name. A league that has
+   ended is never switched for you: the tray says so once, and the list marks
+   it **(ended)**, because poe.ninja keeps serving its last, frozen prices.
 4. Open a reward window and press the hotkey.
 
 The region is stored as a fraction of the client rectangle, so it survives a
@@ -133,7 +138,8 @@ Settings live in `%APPDATA%\logbook-lens\config.json`:
 | Key | Meaning |
 | --- | --- |
 | `hotkey` | Scan hotkey, e.g. `alt+e` |
-| `league` | poe.ninja league name, e.g. `Forbidden Rites` |
+| `league` | poe.ninja league name, e.g. `Standard` |
+| `league_custom` | `true` when the league was typed under **Custom…** |
 | `ocr_language` | Windows OCR language tag, default `en-US` |
 | `region` | Reward region as `left`/`top`/`right`/`bottom` fractions |
 | `ocr_helper_path` | Optional path to a helper build elsewhere |

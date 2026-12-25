@@ -13,13 +13,14 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Sequence
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from .version import APP_ID, UPDATE_REPO_URL, __version__
 
 EXCHANGE_OVERVIEW_URL = "https://poe.ninja/poe2/api/economy/exchange/current/overview"
+INDEX_STATE_URL = "https://poe.ninja/poe2/api/data/index-state"
 CACHE_TTL_SECONDS = 31 * 60
 REQUEST_TIMEOUT_SECONDS = 30
 # poe.ninja is a free service: identify the client and its version honestly so
@@ -62,13 +63,55 @@ def default_exchange_fetcher(league: str, type_name: str) -> dict:
         f"{EXCHANGE_OVERVIEW_URL}?league={quote(league, safe='')}"
         f"&type={quote(type_name, safe='')}"
     )
+    return _fetch_json(url)
+
+
+def default_index_state_fetcher() -> dict:
+    return _fetch_json(INDEX_STATE_URL)
+
+
+def _fetch_json(url: str) -> dict:
     request = Request(url, headers={"User-Agent": USER_AGENT})
     with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.load(response)
 
 
+def current_economy_leagues(
+    fetcher: Callable[[], dict] = default_index_state_fetcher,
+) -> tuple[str, ...]:
+    """Return the leagues poe.ninja prices right now, in its own order.
+
+    An unrecognized payload yields no leagues; network errors reach the caller.
+    """
+    payload = fetcher()
+    leagues = payload.get("economyLeagues") if isinstance(payload, dict) else None
+    if not isinstance(leagues, list):
+        return ()
+    names = (
+        league.get("name") for league in leagues
+        if isinstance(league, dict) and not league.get("isPrivate")
+    )
+    return tuple(
+        name.strip() for name in names if isinstance(name, str) and name.strip()
+    )
+
+
 def is_priceable_league(league: str) -> bool:
     return bool(league) and not _PRIVATE_LEAGUE.search(league)
+
+
+def league_has_ended(
+    league: str, live_leagues: Sequence[str], *, custom: bool = False,
+) -> bool:
+    """Tell whether poe.ninja stopped tracking a league picked from its list.
+
+    poe.ninja keeps answering for an ended league with its last prices, so the
+    list of live leagues is the only sign. An empty list means "unknown", and
+    a custom or private league was never expected to be on it.
+    """
+    if custom or not live_leagues or not is_priceable_league(league):
+        return False
+    return league.casefold() not in {name.casefold() for name in live_leagues}
 
 
 def league_slug(league: str) -> str:

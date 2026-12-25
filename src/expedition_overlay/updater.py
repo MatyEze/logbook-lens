@@ -4,7 +4,8 @@ Velopack only works inside an installed application: constructing an
 ``UpdateManager`` from a source checkout raises ``RuntimeError``. That is the
 normal development case, not an error, so :class:`AppUpdater` swallows it and
 reports :attr:`AppUpdater.available` as ``False``. Every public method is safe
-to call in that state and simply does nothing.
+to call in that state and simply does nothing. In an installed copy the only
+exception that leaves this module is :class:`UpdateCheckError`.
 
 The manager is built lazily through an injectable factory so the tests can
 drive the whole flow with a fake and never touch the real update channel.
@@ -16,7 +17,13 @@ from dataclasses import dataclass
 
 from .version import APP_ID, UPDATE_REPO_URL
 
-__all__ = ["AppUpdater", "UpdateCheckResult", "default_manager_factory"]
+__all__ = [
+    "AppUpdater", "UpdateCheckError", "UpdateCheckResult", "default_manager_factory",
+]
+
+
+class UpdateCheckError(Exception):
+    """The check itself failed; the message is Velopack's own short reason."""
 
 
 @dataclass(frozen=True)
@@ -111,18 +118,20 @@ class AppUpdater:
     # -- update flow -------------------------------------------------------
 
     def check(self) -> UpdateCheckResult | None:
-        """Return the pending release, or ``None`` when there is nothing to do.
+        """Return the pending release, or ``None`` when there is nothing newer.
 
-        A failing check (no network, a rate-limited or missing repository) is
-        indistinguishable from "no update" for the user, so it is reported the
-        same way instead of interrupting them.
+        Raises :class:`UpdateCheckError` when the check fails: Velopack raises
+        for no network and for a rate-limited or missing repository. It still
+        returns ``None`` when a GitHub release lacks a readable release feed.
         """
         if self._manager is None:
             return None
         try:
             info = self._manager.check_for_updates()
-        except Exception:  # noqa: BLE001 - a background check never raises upward
-            return None
+        except Exception as error:  # noqa: BLE001 - the binding raises bare errors
+            # Velopack appends its cause chain below the first line.
+            reason = (str(error).splitlines() or [""])[0].strip()
+            raise UpdateCheckError(reason or type(error).__name__) from error
         if info is None:
             return None
         return UpdateCheckResult(

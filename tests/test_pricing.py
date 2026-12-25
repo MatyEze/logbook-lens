@@ -7,7 +7,9 @@ from expedition_overlay.pricing import (
     EXPEDITION_REWARD_TYPES,
     ExpeditionPriceService,
     core_rate,
+    current_economy_leagues,
     is_priceable_league,
+    league_has_ended,
     league_slug,
     match_exchange_price,
 )
@@ -54,6 +56,56 @@ def test_private_leagues_are_never_priced():
     assert is_priceable_league("Forbidden Rites")
     assert not is_priceable_league("Forbidden Rites (PL12345)")
     assert not is_priceable_league("")
+
+
+def test_current_leagues_keep_the_api_order_and_skip_unusable_entries():
+    payload = {
+        "economyLeagues": [
+            {"name": "Conquerors of Wraeclast", "isPrivate": False},
+            {"name": "My Friends (PL12345)", "isPrivate": True},
+            {"url": "nameless"},
+            {"name": None},
+            {"name": "  "},
+            "not an object",
+            {"name": "Standard"},
+        ],
+        "oldEconomyLeagues": [{"name": "Forbidden Rites"}],
+    }
+
+    assert current_economy_leagues(lambda: payload) == (
+        "Conquerors of Wraeclast", "Standard",
+    )
+
+
+@pytest.mark.parametrize(
+    "payload", [None, ["unexpected"], {}, {"economyLeagues": None}],
+)
+def test_an_unrecognized_index_state_lists_no_leagues(payload):
+    assert current_economy_leagues(lambda: payload) == ()
+
+
+def test_a_network_error_while_listing_leagues_reaches_the_caller():
+    def fetcher():
+        raise TimeoutError("poe.ninja is slow")
+
+    with pytest.raises(TimeoutError):
+        current_economy_leagues(fetcher)
+
+
+def test_a_league_missing_from_the_live_ones_has_ended():
+    live = ("Conquerors of Wraeclast", "Standard")
+
+    assert league_has_ended("Forbidden Rites", live)
+    assert not league_has_ended("Standard", live)
+    assert not league_has_ended("standard", live)
+
+
+def test_a_league_is_never_called_ended_without_grounds():
+    live = ("Standard",)
+
+    assert not league_has_ended("Forbidden Rites", ()), "no list means unknown"
+    assert not league_has_ended("Forbidden Rites", live, custom=True)
+    assert not league_has_ended("My Friends (PL12345)", live)
 
 
 def test_league_slug_matches_the_poe_ninja_url_shape():

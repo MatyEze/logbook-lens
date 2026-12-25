@@ -8,12 +8,20 @@ the window, the screen grabs and the overlay replaced by stand-ins.
 """
 
 import inspect
+import threading
 
 import pytest
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QCoreApplication, QRect
 from PySide6.QtGui import QImage
 
 from expedition_overlay import app, capture, ocr
+from expedition_overlay.config import (
+    DEFAULT_LEAGUE,
+    AppConfig,
+    league_is_unset,
+    load_config,
+    save_config,
+)
 from expedition_overlay.controller import (
     RewardPriceRow,
     ScanController,
@@ -26,6 +34,8 @@ from expedition_overlay.overlay import (
     STATUS_KIND_SCANNING,
     scanning_status,
 )
+from expedition_overlay.settings_dialog import SettingsDialog
+from expedition_overlay.updater import UpdateCheckError, UpdateCheckResult
 from expedition_overlay.version import __version__
 
 CLIENT_RECT = QRect(100, 50, 800, 600)
@@ -365,3 +375,276 @@ def test_a_stale_failure_timeout_never_hides_a_newer_plate(tray_app):
     shell._hide_status(shell._overlay_generation)
     assert overlay.hides == 1
     assert app.FAILURE_PLATE_TIMEOUT_MS >= 3000
+
+
+LIVE_LEAGUES = ("Conquerors of Wraeclast", "HC Conquerors of Wraeclast", "Standard")
+
+
+@pytest.fixture()
+def prefetches(tray_app, monkeypatch):
+    """Keep the background prefetch away from the network."""
+    shell, _, _ = tray_app
+    calls = []
+    monkeypatch.setattr(
+        shell._controller, "prefetch_prices", lambda: calls.append(True),
+    )
+    return calls
+
+
+def _store(shell, config):
+    """Put the shell in the state of a start with an already stored config."""
+    save_config(config, shell._config_path)
+    shell._config = config
+    shell._league_unset = league_is_unset(shell._config_path)
+
+
+def test_a_first_run_stores_the_current_challenge_league(
+    tray_app, prefetches, monkeypatch,
+):
+    shell, _, notifications = tray_app
+    monkeypatch.setattr(app, "current_economy_leagues", lambda: LIVE_LEAGUES)
+
+    shell._load_leagues()
+
+    assert load_config(shell._config_path).league == "Conquerors of Wraeclast"
+    assert not league_is_unset(shell._config_path)
+    assert len(notifications) == 1
+    assert "Conquerors of Wraeclast" in notifications[0]
+
+
+def test_an_offline_first_run_uses_the_default_and_resolves_it_later(
+    tray_app, prefetches, monkeypatch,
+):
+    shell, _, notifications = tray_app
+
+    def offline():
+        raise OSError("offline")
+
+    monkeypatch.setattr(app, "current_economy_leagues", offline)
+    shell._load_leagues()
+    assert shell._config.league == DEFAULT_LEAGUE
+    assert notifications == []
+
+    region = {"left": 0.1, "top": 0.2, "right": 0.4, "bottom": 0.8}
+    monkeypatch.setattr(app, "choose_region", lambda: region)
+    shell.set_region()
+    assert load_config(shell._config_path).region == region
+    assert league_is_unset(shell._config_path), (
+        "storing a region must not turn the stand-in league into a choice"
+    )
+
+    monkeypatch.setattr(app, "current_economy_leagues", lambda: LIVE_LEAGUES)
+    shell._load_leagues()
+    assert load_config(shell._config_path).league == "Conquerors of Wraeclast"
+
+
+def test_an_ended_league_is_reported_once_and_never_switched(tray_app):
+    shell, overlay, notifications = tray_app
+    config = AppConfig(league="Forbidden Rites")
+    _store(shell, config)
+
+    shell._leagues_loaded.emit(LIVE_LEAGUES)
+    shell._leagues_loaded.emit(LIVE_LEAGUES)
+
+    assert len(notifications) == 1
+    assert "Forbidden Rites" in notifications[0]
+    assert "frozen" in notifications[0]
+    assert overlay.statuses == [], "it is not a scan the player asked for"
+    assert load_config(shell._config_path) == config
+
+
+@pytest.mark.parametrize(
+    ("config", "leagues"),
+    [
+        (AppConfig(league="Standard"), LIVE_LEAGUES),
+        (AppConfig(league="My Friends", league_custom=True), LIVE_LEAGUES),
+        (AppConfig(league="Forbidden Rites"), ()),
+    ],
+)
+def test_live_custom_and_unknown_leagues_raise_no_warning(tray_app, config, leagues):
+    shell, _, notifications = tray_app
+    _store(shell, config)
+
+    shell._leagues_loaded.emit(leagues)
+
+    assert notifications == []
+    assert load_config(shell._config_path) == config
+
+
+def test_saving_other_settings_keeps_a_league_resolved_behind_the_dialog(
+    tray_app, prefetches, monkeypatch,
+):
+    shell, _, _ = tray_app
+
+    class _Dialog:
+        Accepted = 1
+
+        def __init__(self, config, **_kwargs):
+            self._config = config
+
+        def exec(self):
+            shell._leagues_loaded.emit(LIVE_LEAGUES)
+            return self.Accepted
+
+        def settings(self):
+            return app.replace(self._config, hotkey="alt+q")
+
+        def show_update_check(self, version, error):
+            pass
+
+    monkeypatch.setattr(app, "SettingsDialog", _Dialog)
+    monkeypatch.setattr(shell._hotkey, "configure", lambda hotkey: None)
+    monkeypatch.setattr(shell._hotkey, "start", lambda: True)
+
+    shell.open_settings()
+
+    stored = load_config(shell._config_path)
+    assert (stored.league, stored.hotkey) == ("Conquerors of Wraeclast", "alt+q")
+
+
+class _InstalledUpdater(_StubUpdater):
+    """An installed copy whose check answers only when the test lets it."""
+
+    available = True
+
+    def __init__(self, result=None, *, downloads=True, error=None):
+        self.checks = 0
+        self.restarts = 0
+        self._result = result
+        self._downloads = downloads
+        self._error = error
+        self._started = threading.Event()
+        self._release = threading.Event()
+        self._thread = None
+
+    def check(self):
+        self.checks += 1
+        self._thread = threading.current_thread()
+        self._started.set()
+        assert self._release.wait(timeout=5)
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    def download(self, result) -> bool:
+        return self._downloads
+
+    def apply_and_restart(self, result) -> bool:
+        self.restarts += 1
+        return True
+
+    def finish(self):
+        assert self._started.wait(timeout=5)
+        self._release.set()
+        self._thread.join(timeout=5)
+        assert not self._thread.is_alive()
+        QCoreApplication.processEvents()
+
+
+def _open_settings(shell, monkeypatch, while_open):
+    """Open the real dialog and run ``while_open(dialog)`` instead of its loop."""
+    opened = []
+
+    def run(dialog):
+        opened.append(dialog)
+        while_open(dialog)
+        return SettingsDialog.Rejected
+
+    monkeypatch.setattr(app, "current_economy_leagues", lambda: ())
+    monkeypatch.setattr(SettingsDialog, "exec", run)
+    shell.open_settings()
+    return opened[0]
+
+
+@pytest.mark.parametrize(
+    ("updater", "label", "installable"),
+    [
+        (_InstalledUpdater(UpdateCheckResult("1.4.0")), "1.4.0 is downloaded", True),
+        (_InstalledUpdater(), "is up to date", False),
+        (
+            _InstalledUpdater(error=UpdateCheckError("http status: 403")),
+            "Could not check for updates: http status: 403", False,
+        ),
+        (
+            _InstalledUpdater(UpdateCheckResult("1.4.0"), downloads=False),
+            "1.4.0 could not be downloaded", False,
+        ),
+    ],
+    ids=["found", "up-to-date", "check-failed", "download-failed"],
+)
+def test_a_manual_check_reports_its_outcome_without_restarting(
+    tray_app, monkeypatch, updater, label, installable,
+):
+    shell, _, notifications = tray_app
+    shell._updater = updater
+
+    def check(dialog):
+        dialog.check_button.click()
+        assert "Checking" in dialog.update_label.text()
+        updater.finish()
+        assert label in dialog.update_label.text()
+        assert dialog.update_button.isEnabled() is installable
+
+    _open_settings(shell, monkeypatch, check)
+
+    assert updater.restarts == 0, "only the user picks the moment to restart"
+    assert shell._update_action.isVisible() is installable
+    assert len(notifications) == int(installable)
+
+
+def test_a_manual_check_joins_the_poll_already_in_flight(tray_app, monkeypatch):
+    shell, _, _ = tray_app
+    updater = shell._updater = _InstalledUpdater()
+    shell._poll_for_updates()
+
+    def check(dialog):
+        dialog.check_button.click()
+        updater.finish()
+        assert "is up to date" in dialog.update_label.text()
+
+    _open_settings(shell, monkeypatch, check)
+    assert updater.checks == 1
+
+    shell._poll_for_updates()
+    updater.finish()
+    assert updater.checks == 2, "a finished check must not block the next one"
+
+
+def test_a_check_ending_after_the_dialog_closed_still_reaches_the_tray(
+    tray_app, monkeypatch,
+):
+    shell, _, notifications = tray_app
+    updater = shell._updater = _InstalledUpdater(UpdateCheckResult("1.4.0"))
+
+    dialog = _open_settings(
+        shell, monkeypatch, lambda dialog: dialog.check_button.click(),
+    )
+    updater.finish()
+
+    assert "Checking" in dialog.update_label.text(), "a closed dialog hears nothing"
+    assert shell._update_action.isVisible()
+    assert "1.4.0" in notifications[-1]
+
+
+def test_a_development_build_offers_no_update_check(tray_app, monkeypatch):
+    shell, _, _ = tray_app
+
+    def look(dialog):
+        assert dialog.check_button is None
+
+    _open_settings(shell, monkeypatch, look)
+
+
+@pytest.mark.parametrize("start", ["_start_update_flow", "_poll_for_updates"])
+def test_a_failed_background_check_stays_silent_and_allows_the_next(tray_app, start):
+    shell, overlay, notifications = tray_app
+    updater = shell._updater = _InstalledUpdater(error=UpdateCheckError("offline"))
+
+    getattr(shell, start)()
+    updater.finish()
+
+    assert notifications == []
+    assert overlay.statuses == []
+    shell._poll_for_updates()
+    updater.finish()
+    assert updater.checks == 2

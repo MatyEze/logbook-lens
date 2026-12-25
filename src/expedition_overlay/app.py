@@ -12,7 +12,7 @@ from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from . import capture, ocr
-from .config import AppConfig, load_config, save_config
+from .config import AppConfig, league_is_unset, load_config, save_config
 from .controller import ROW_STATUS_PRICED, ScanController, ScanError, ScanResult
 from .hotkeys import GlobalHotkey
 from .matching import SafeRewardNameResolver, load_reward_name_bundle
@@ -23,10 +23,14 @@ from .overlay import (
     logbook_icon_path,
     scanning_status,
 )
-from .pricing import ExpeditionPriceService
+from .pricing import (
+    ExpeditionPriceService,
+    current_economy_leagues,
+    league_has_ended,
+)
 from .region_dialog import choose_region
 from .settings_dialog import SettingsDialog
-from .updater import AppUpdater, UpdateCheckResult
+from .updater import AppUpdater, UpdateCheckError, UpdateCheckResult
 from .version import APP_NAME
 
 CAPTURE_FRAME_COUNT = 3
@@ -39,6 +43,8 @@ FAILURE_PLATE_TIMEOUT_MS = 5000
 # Two hours: often enough to pick a release up the same session, rare enough
 # that a played evening spends almost no time talking to GitHub.
 UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000
+# A league can end while the tool sits in the tray for days.
+LEAGUE_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000
 
 
 class ExpeditionOverlayApp(QObject):
@@ -51,13 +57,20 @@ class ExpeditionOverlayApp(QObject):
     # Startup and update problems are not a scan the player just asked for, so
     # they stay in the tray instead of covering the game with a red plate.
     _startup_failed = Signal(str)
+    _leagues_loaded = Signal(object)
     _update_found = Signal(object)
     _update_failed = Signal(str)
+    # Ends every check: the version made ready, or None and why it is missing.
+    _update_checked = Signal(object, str)
 
     def __init__(self, config_path: Path | None = None, parent=None, *, updater=None):
         super().__init__(parent)
         self._config_path = config_path
         self._config = load_config(config_path)
+        # True until poe.ninja or the user names a league; the default merely
+        # stands in for it, and is never stored as if it had been chosen.
+        self._league_unset = league_is_unset(config_path)
+        self._reported_ended_leagues: set[str] = set()
         self._prices = ExpeditionPriceService()
         names, dictionary_version = load_reward_name_bundle()
         self._resolver = SafeRewardNameResolver(names, dictionary_version)
@@ -96,17 +109,25 @@ class ExpeditionOverlayApp(QObject):
 
         self._updater = updater if updater is not None else AppUpdater()
         self._pending_update: UpdateCheckResult | None = None
+        # Only touched on the UI thread, where every check starts and ends.
+        self._update_checking = False
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(UPDATE_CHECK_INTERVAL_MS)
         self._update_timer.timeout.connect(self._poll_for_updates)
+
+        self._league_timer = QTimer(self)
+        self._league_timer.setInterval(LEAGUE_CHECK_INTERVAL_MS)
+        self._league_timer.timeout.connect(self._check_league)
 
         self._scan_requested.connect(self.request_scan)
         self._scan_finished.connect(self._show_result)
         self._rows_detected.connect(self._show_detected_rows)
         self._scan_failed.connect(self._report_scan_failure)
         self._startup_failed.connect(self._report_failure)
+        self._leagues_loaded.connect(self._review_league)
         self._update_found.connect(self._offer_update)
         self._update_failed.connect(self._report_failure)
+        self._update_checked.connect(self._finish_update_check)
 
         self._tray = self._build_tray()
         self._hotkey = GlobalHotkey(
@@ -125,10 +146,13 @@ class ExpeditionOverlayApp(QObject):
                 QSystemTrayIcon.Warning,
             )
         threading.Thread(target=self._warm_up, daemon=True).start()
+        self._check_league()
+        self._league_timer.start()
         self._start_update_flow()
 
     def close(self) -> None:
         self._update_timer.stop()
+        self._league_timer.stop()
         self._hotkey.stop()
         self.hide_overlay()
         self._ocr.close()
@@ -152,7 +176,57 @@ class ExpeditionOverlayApp(QObject):
                 self._config.ocr_language,
             )))
             return
-        self._controller.prefetch_prices()
+        # On a first run the prefetch follows once the league is known.
+        if not self._league_unset:
+            self._controller.prefetch_prices()
+
+    # -- league ------------------------------------------------------------
+
+    def _check_league(self) -> None:
+        """Ask poe.ninja for the live leagues off the UI thread."""
+        threading.Thread(target=self._load_leagues, daemon=True).start()
+
+    def _load_leagues(self) -> None:
+        try:
+            leagues = current_economy_leagues()
+        except Exception:  # noqa: BLE001 - unknown leagues are never "ended"
+            return
+        self._leagues_loaded.emit(leagues)
+
+    def _review_league(self, leagues: tuple[str, ...]) -> None:
+        """Fill in a league nobody chose, or say that the chosen one is over.
+
+        A stored league is never switched automatically: softcore, hardcore
+        and Standard cannot be inferred from an ended league, and a wrong
+        guess would show wrong prices without anyone noticing.
+        """
+        if not leagues:
+            return
+        if self._league_unset:
+            self._league_unset = False
+            # poe.ninja lists the current challenge league first.
+            self._apply_config(
+                replace(self._config, league=leagues[0], league_custom=False),
+            )
+            self._notify(
+                f"League set to {leagues[0]}. Change it under Settings.",
+                QSystemTrayIcon.Information,
+            )
+            threading.Thread(
+                target=self._controller.prefetch_prices, daemon=True,
+            ).start()
+            return
+        league = self._config.league
+        if league in self._reported_ended_leagues or not league_has_ended(
+            league, leagues, custom=self._config.league_custom,
+        ):
+            return
+        self._reported_ended_leagues.add(league)
+        self._notify(
+            f"League \"{league}\" is no longer tracked by poe.ninja, so its "
+            "prices are frozen. Choose a league under Settings.",
+            QSystemTrayIcon.Warning,
+        )
 
     # -- updates -----------------------------------------------------------
 
@@ -164,6 +238,7 @@ class ExpeditionOverlayApp(QObject):
         """
         if not self._updater.available:
             return
+        self._update_checking = True
         threading.Thread(target=self._install_update_now, daemon=True).start()
         self._update_timer.start()
 
@@ -173,21 +248,42 @@ class ExpeditionOverlayApp(QObject):
         Restarting is free at this point, so no question is asked. Any failure
         is silent; the periodic check will offer the release later instead.
         """
-        result = self._updater.check()
+        try:
+            result = self._updater.check()
+        except UpdateCheckError as error:
+            self._update_checked.emit(None, _check_error(error))
+            return
         if result is None or not self._updater.download(result):
+            self._update_checked.emit(None, _download_error(result))
             return
         if not self._updater.apply_and_restart(result):
             self._update_found.emit(result)
+        self._update_checked.emit(result.version, "")
 
     def _poll_for_updates(self) -> None:
-        """Periodic path: prepare the release without interrupting a session."""
+        """Periodic and on-demand path: prepare the release, never restart.
+
+        A check already in flight answers for this one too.
+        """
+        if self._update_checking:
+            return
+        self._update_checking = True
         threading.Thread(target=self._prepare_update, daemon=True).start()
 
     def _prepare_update(self) -> None:
-        result = self._updater.check()
+        try:
+            result = self._updater.check()
+        except UpdateCheckError as error:
+            self._update_checked.emit(None, _check_error(error))
+            return
         if result is None or not self._updater.download(result):
+            self._update_checked.emit(None, _download_error(result))
             return
         self._update_found.emit(result)
+        self._update_checked.emit(result.version, "")
+
+    def _finish_update_check(self, _version, _error: str) -> None:
+        self._update_checking = False
 
     def _offer_update(self, result) -> None:
         """Expose a downloaded release; the user picks the moment to restart.
@@ -444,27 +540,45 @@ class ExpeditionOverlayApp(QObject):
         self._notify("Reward region saved.", QSystemTrayIcon.Information)
 
     def open_settings(self) -> None:
+        opened = self._config
         dialog = SettingsDialog(
-            self._config,
+            opened,
+            load_leagues=current_economy_leagues,
             on_set_region=lambda parent: choose_region(parent),
             version=self._updater.current_version(),
             # A development build has nothing to update, so the dialog is told
             # by the absent callback rather than by a separate flag.
             on_update=self.apply_pending_update if self._updater.available else None,
+            on_check_update=(
+                self._poll_for_updates if self._updater.available else None
+            ),
             pending_update_version=(
                 self._pending_update.version if self._pending_update else None
             ),
         )
-        if dialog.exec() != SettingsDialog.Accepted:
+        self._update_checked.connect(dialog.show_update_check)
+        accepted = dialog.exec() == SettingsDialog.Accepted
+        self._update_checked.disconnect(dialog.show_update_check)
+        if not accepted:
             return
-        self._apply_config(dialog.settings())
+        settings = dialog.settings()
+        if _league_choice(settings) == _league_choice(opened):
+            # The first-run league may have been resolved behind the dialog.
+            settings = replace(
+                settings,
+                league=self._config.league,
+                league_custom=self._config.league_custom,
+            )
+        self._apply_config(settings)
 
     def _apply_config(self, config: AppConfig) -> None:
         """Persist the new settings and re-arm whatever they changed."""
         previous = self._config
         self._config = config
+        if _league_choice(config) != _league_choice(previous):
+            self._league_unset = False
         try:
-            save_config(config, self._config_path)
+            save_config(config, self._config_path, omit_league=self._league_unset)
         except OSError as error:
             self._notify(f"Settings could not be saved: {error}", QSystemTrayIcon.Warning)
         self._overlay.set_style(
@@ -486,6 +600,21 @@ class ExpeditionOverlayApp(QObject):
             self._tray.showMessage(APP_NAME, message, icon, TRAY_MESSAGE_TIMEOUT_MS)
         else:
             QMessageBox.warning(None, APP_NAME, message)
+
+
+def _check_error(error: UpdateCheckError) -> str:
+    return f"Could not check for updates: {error}"
+
+
+def _download_error(result: UpdateCheckResult | None) -> str:
+    """Describe a found release that could not be fetched; no release, no error."""
+    if result is None:
+        return ""
+    return f"Version {result.version} could not be downloaded. Try again later."
+
+
+def _league_choice(config: AppConfig) -> tuple[str, bool]:
+    return config.league, config.league_custom
 
 
 def run(argv: list[str] | None = None) -> int:

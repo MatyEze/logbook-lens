@@ -7,6 +7,7 @@ from expedition_overlay.config import (
     AppConfig,
     OverlayStyle,
     default_config_path,
+    league_is_unset,
     load_config,
     save_config,
 )
@@ -37,6 +38,7 @@ def test_settings_survive_a_save_and_load_round_trip(tmp_path):
     config = AppConfig(
         hotkey="ctrl+shift+e",
         league="Forbidden Rites",
+        league_custom=True,
         ocr_language="en-GB",
         region={"left": 0.1, "top": 0.2, "right": 0.4, "bottom": 0.8},
         ocr_helper_path=r"C:\tools\ExpeditionWindowsOcr.exe",
@@ -55,6 +57,28 @@ def test_a_missing_or_broken_file_falls_back_to_defaults(tmp_path):
 
     assert load_config(missing) == AppConfig()
     assert load_config(broken) == AppConfig()
+
+
+def test_a_config_without_the_custom_league_flag_is_not_custom():
+    assert AppConfig.from_dict({"league": "Standard"}).league_custom is False
+    assert AppConfig.from_dict({"league_custom": "yes"}).league_custom is False
+
+
+def test_only_a_config_without_a_league_counts_as_unset(tmp_path):
+    path = tmp_path / "config.json"
+    assert league_is_unset(path)
+
+    path.write_text('{"hotkey": "alt+e"}', encoding="utf-8")
+    assert league_is_unset(path)
+
+    save_config(AppConfig(), path)
+    assert not league_is_unset(path), "a stored default is still a stored league"
+
+    save_config(AppConfig(), path, omit_league=True)
+    assert league_is_unset(path)
+
+    path.write_text("{not json", encoding="utf-8")
+    assert not league_is_unset(path), "a repairable file must not be overwritten"
 
 
 def test_out_of_range_and_wrong_typed_values_are_repaired(tmp_path):
