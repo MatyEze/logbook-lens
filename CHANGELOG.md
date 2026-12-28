@@ -6,7 +6,7 @@ extracts that section and hands it to Velopack as the release notes, so this
 text is what users read on the GitHub release page and what the build refuses
 to ship without.
 
-## Unreleased
+## 0.4.2 - 2026-12-28
 
 ### Fixed
 
