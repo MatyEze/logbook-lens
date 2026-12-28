@@ -46,6 +46,37 @@ def _window_client_rect(hwnd) -> QRect | None:
     return _native_rect_to_qt(hwnd, QRect(origin.x, origin.y, width, height))
 
 
+def path_of_exile_windows() -> list[int]:
+    """Return the handle of every visible Path of Exile window.
+
+    A failing Win32 call raises, so that it is never mistaken for "no window".
+    """
+    if sys.platform != "win32":
+        return []
+    user32 = ctypes.windll.user32
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+
+    candidates: list[int] = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    @enum_proc
+    def collect(hwnd, _lparam):
+        if (
+            user32.IsWindowVisible(hwnd)
+            and WINDOW_TITLE_MARKER in _window_title(hwnd).casefold()
+        ):
+            candidates.append(hwnd)
+        return True
+
+    user32.EnumWindows(collect, 0)
+    return candidates
+
+
 def path_of_exile_client_rect() -> QRect | None:
     """Return the game's client rect in global coordinates, or ``None``.
 
@@ -66,27 +97,12 @@ def path_of_exile_client_rect() -> QRect | None:
         user32.GetClientRect.restype = wintypes.BOOL
         user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
         user32.ClientToScreen.restype = wintypes.BOOL
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
 
         foreground = user32.GetForegroundWindow()
         if foreground and WINDOW_TITLE_MARKER in _window_title(foreground).casefold():
             return _window_client_rect(foreground)
 
-        candidates: list[int] = []
-        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-        @enum_proc
-        def collect(hwnd, _lparam):
-            if (
-                user32.IsWindowVisible(hwnd)
-                and WINDOW_TITLE_MARKER in _window_title(hwnd).casefold()
-            ):
-                candidates.append(hwnd)
-            return True
-
-        user32.EnumWindows(collect, 0)
-        for hwnd in candidates:
+        for hwnd in path_of_exile_windows():
             rect = _window_client_rect(hwnd)
             if rect is not None:
                 return rect

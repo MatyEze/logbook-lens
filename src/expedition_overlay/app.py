@@ -7,13 +7,20 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QTimer, Signal
+from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QMenu,
+    QMessageBox,
+    QStyle,
+    QSystemTrayIcon,
+)
 
 from . import capture, ocr
 from .config import AppConfig, league_is_unset, load_config, save_config
 from .controller import ROW_STATUS_PRICED, ScanController, ScanError, ScanResult
+from .elevation import ElevatedGameWatch, can_be_outranked
 from .hotkeys import GlobalHotkey
 from .matching import SafeRewardNameResolver, load_reward_name_bundle
 from .overlay import (
@@ -45,6 +52,9 @@ FAILURE_PLATE_TIMEOUT_MS = 5000
 UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000
 # A league can end while the tool sits in the tray for days.
 LEAGUE_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000
+# Soon enough to explain a dead hotkey before the player gives up on it; most
+# checks only list the open windows.
+ELEVATION_CHECK_INTERVAL_MS = 3000
 
 
 class ExpeditionOverlayApp(QObject):
@@ -71,6 +81,7 @@ class ExpeditionOverlayApp(QObject):
         # stands in for it, and is never stored as if it had been chosen.
         self._league_unset = league_is_unset(config_path)
         self._reported_ended_leagues: set[str] = set()
+        self._elevated_games = ElevatedGameWatch(capture.path_of_exile_windows)
         self._prices = ExpeditionPriceService()
         names, dictionary_version = load_reward_name_bundle()
         self._resolver = SafeRewardNameResolver(names, dictionary_version)
@@ -119,6 +130,10 @@ class ExpeditionOverlayApp(QObject):
         self._league_timer.setInterval(LEAGUE_CHECK_INTERVAL_MS)
         self._league_timer.timeout.connect(self._check_league)
 
+        self._elevation_timer = QTimer(self)
+        self._elevation_timer.setInterval(ELEVATION_CHECK_INTERVAL_MS)
+        self._elevation_timer.timeout.connect(self._check_game_elevation)
+
         self._scan_requested.connect(self.request_scan)
         self._scan_finished.connect(self._show_result)
         self._rows_detected.connect(self._show_detected_rows)
@@ -149,10 +164,15 @@ class ExpeditionOverlayApp(QObject):
         self._check_league()
         self._league_timer.start()
         self._start_update_flow()
+        # The game is usually opened after the tool, so this keeps looking. An
+        # elevated tool outranks nothing and has no reason to.
+        if can_be_outranked():
+            self._elevation_timer.start()
 
     def close(self) -> None:
         self._update_timer.stop()
         self._league_timer.stop()
+        self._elevation_timer.stop()
         self._hotkey.stop()
         self.hide_overlay()
         self._ocr.close()
@@ -179,6 +199,36 @@ class ExpeditionOverlayApp(QObject):
         # On a first run the prefetch follows once the league is known.
         if not self._league_unset:
             self._controller.prefetch_prices()
+
+    def _check_game_elevation(self) -> None:
+        """Say once per game launch why the hotkey is dead over an elevated game.
+
+        Polled, because the hotkey can never trigger this check itself: its
+        key presses are exactly what Windows withholds. A box over a running
+        scan would end up in the captured frames, and one under an open dialog
+        could not be reached, so both cases wait for a later poll. The warning
+        box is such a dialog itself, which keeps a second one from opening.
+        """
+        if self._running or QApplication.activeModalWidget() is not None:
+            return
+        if self._elevated_games.poll():
+            self._show_elevation_warning()
+
+    def _show_elevation_warning(self) -> None:
+        """Use a box, since Windows hides tray balloons while a game runs."""
+        box = QMessageBox(
+            QMessageBox.Warning,
+            f"{APP_NAME} - hotkey blocked",
+            "Path of Exile is running with administrator rights, so Windows "
+            "keeps the scan hotkey from working in the game.\n\n"
+            f"Restart {APP_NAME} with administrator rights to use the hotkey.",
+            QMessageBox.Ok,
+        )
+        # The title bar would otherwise carry the generic window icon.
+        box.setWindowIcon(box.style().standardIcon(QStyle.SP_MessageBoxWarning))
+        # Without it the box can open unseen behind the game.
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        box.exec()
 
     # -- league ------------------------------------------------------------
 

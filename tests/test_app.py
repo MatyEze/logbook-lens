@@ -9,9 +9,10 @@ the window, the screen grabs and the overlay replaced by stand-ins.
 
 import inspect
 import threading
+from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QRect
+from PySide6.QtCore import QCoreApplication, QEventLoop, QRect, Qt, QTimer
 from PySide6.QtGui import QImage
 
 from expedition_overlay import app, capture, ocr
@@ -28,6 +29,7 @@ from expedition_overlay.controller import (
     ScanError,
     ScanResult,
 )
+from expedition_overlay.elevation import ElevatedGameWatch
 from expedition_overlay.overlay import (
     STATUS_FAILURE_PREFIX,
     STATUS_KIND_FAILURE,
@@ -375,6 +377,146 @@ def test_a_stale_failure_timeout_never_hides_a_newer_plate(tray_app):
     shell._hide_status(shell._overlay_generation)
     assert overlay.hides == 1
     assert app.FAILURE_PLATE_TIMEOUT_MS >= 3000
+
+
+# Process ids of the game.
+FIRST_LAUNCH, SECOND_LAUNCH, THIRD_LAUNCH = 101, 202, 303
+
+
+@pytest.fixture()
+def elevation(tray_app, monkeypatch):
+    """The shell with start() cut off from the outside and the box recorded."""
+    shell, _, _ = tray_app
+    monkeypatch.setattr(shell._tray, "show", lambda: None)
+    monkeypatch.setattr(shell._hotkey, "start", lambda: True)
+    monkeypatch.setattr(shell, "_warm_up", lambda: None)
+    monkeypatch.setattr(shell, "_check_league", lambda: None)
+    monkeypatch.setattr(shell, "_capture_frame", lambda: None)
+    state = SimpleNamespace(
+        games={FIRST_LAUNCH}, own=False, boxes=[], on_exec=lambda: None,
+    )
+    # One window per process, so the same number can stand for both.
+    shell._elevated_games = ElevatedGameWatch(
+        lambda: state.games,
+        process_id_of=lambda hwnd: hwnd,
+        is_elevated=lambda process_id: True,
+    )
+    monkeypatch.setattr(app, "can_be_outranked", lambda: not state.own)
+
+    def record(box):
+        state.boxes.append(box)
+        state.on_exec()
+
+    monkeypatch.setattr(app.QMessageBox, "exec", record)
+    return state
+
+
+def test_a_game_elevated_after_the_start_is_reported_in_a_box(tray_app, elevation):
+    shell, _, notifications = tray_app
+    elevation.games = set()
+    shell.start()
+    timer = shell._elevation_timer
+    timer.timeout.emit()
+    assert elevation.boxes == []
+    assert timer.interval() == app.ELEVATION_CHECK_INTERVAL_MS
+
+    elevation.games = {FIRST_LAUNCH}
+    timer.timeout.emit()
+
+    assert len(elevation.boxes) == 1
+    box = elevation.boxes[0]
+    assert app.APP_NAME in box.windowTitle()
+    assert "administrator rights" in box.text()
+    assert box.windowFlags() & Qt.WindowStaysOnTopHint
+    assert notifications == [], "Windows hides balloons while a game runs"
+
+
+def test_every_launch_of_an_elevated_game_is_reported_once(tray_app, elevation):
+    shell, _, _ = tray_app
+    shell.start()
+    timer = shell._elevation_timer
+    shown = []
+    for games in (
+        {FIRST_LAUNCH}, {FIRST_LAUNCH},  # opened, and still open
+        None, {FIRST_LAUNCH},  # one failed listing while it stays open
+        set(), set(),  # closed
+        {SECOND_LAUNCH}, {SECOND_LAUNCH},  # reopened
+        {THIRD_LAUNCH},  # restarted faster than the poll could notice
+        set(), {THIRD_LAUNCH},  # reopened under a process id used before
+    ):
+        elevation.games = games
+        timer.timeout.emit()
+        shown.append(len(elevation.boxes))
+
+    assert shown == [1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 4]
+    assert timer.isActive(), "the next launch has to be noticed too"
+
+
+def test_the_elevation_box_never_opens_on_top_of_itself(
+    tray_app, elevation, monkeypatch,
+):
+    shell, _, _ = tray_app
+    shell.start()
+
+    def poll_behind_the_box():
+        monkeypatch.setattr(
+            app.QApplication, "activeModalWidget", lambda: elevation.boxes[0],
+        )
+        elevation.games = {FIRST_LAUNCH, SECOND_LAUNCH}
+        shell._elevation_timer.timeout.emit()
+
+    elevation.on_exec = poll_behind_the_box
+    shell._elevation_timer.timeout.emit()
+
+    assert len(elevation.boxes) == 1
+
+
+def test_the_elevation_timer_really_drives_the_check(tray_app, elevation):
+    shell, _, _ = tray_app
+    loop = QEventLoop()
+    elevation.on_exec = loop.quit
+    shell._elevation_timer.setInterval(1)
+    QTimer.singleShot(5000, loop.quit)
+
+    shell.start()
+    loop.exec()
+
+    assert len(elevation.boxes) == 1
+
+
+def test_an_elevated_tool_never_polls_for_an_elevated_game(tray_app, elevation):
+    shell, _, _ = tray_app
+    elevation.own = True
+
+    shell.start()
+
+    assert not shell._elevation_timer.isActive()
+    assert elevation.boxes == []
+
+
+def test_the_elevation_box_waits_for_a_running_scan(tray_app, elevation):
+    shell, _, _ = tray_app
+    shell.start()
+    assert shell.request_scan() is True
+
+    shell._elevation_timer.timeout.emit()
+    assert elevation.boxes == [], "the box would land in the captured frames"
+    assert shell._elevation_timer.isActive()
+
+    shell._running = False
+    shell._elevation_timer.timeout.emit()
+    assert len(elevation.boxes) == 1
+
+
+def test_the_elevation_box_waits_for_an_open_dialog(tray_app, elevation, monkeypatch):
+    shell, _, _ = tray_app
+    shell.start()
+    monkeypatch.setattr(app.QApplication, "activeModalWidget", lambda: object())
+
+    shell._elevation_timer.timeout.emit()
+
+    assert elevation.boxes == [], "it could open unreachable under the dialog"
+    assert shell._elevation_timer.isActive()
 
 
 LIVE_LEAGUES = ("Conquerors of Wraeclast", "HC Conquerors of Wraeclast", "Standard")

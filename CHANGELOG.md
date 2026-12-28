@@ -6,6 +6,16 @@ extracts that section and hands it to Velopack as the release notes, so this
 text is what users read on the GitHub release page and what the build refuses
 to ship without.
 
+## Unreleased
+
+### Fixed
+
+- **A silent hotkey now has an explanation.** When Path of Exile runs as
+  administrator and Logbook Lens does not, Windows keeps the scan hotkey from
+  working in the game, while **Scan now** in the tray menu still does. A
+  warning box now says so every time the game is opened that way.
+  Restart Logbook Lens as administrator to get the hotkey back.
+
 ## 0.4.1 - 2026-12-25
 
 ### Fixed

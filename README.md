@@ -36,7 +36,8 @@ Both downloads above come from the
 [Releases page](https://github.com/MatyEze/logbook-lens/releases):
 
 - **`LogbookLens-win-Setup.exe`** - the normal choice. It installs per user,
-  needs no administrator rights, and adds a Start menu and desktop shortcut.
+  needs no administrator rights to do so, and adds a Start menu and desktop
+  shortcut.
 - **`LogbookLens-win-Portable.zip`** - unzip it anywhere and run
   `Logbook Lens.exe`. Nothing is written outside the folder and your settings.
 
@@ -125,6 +126,13 @@ Default: <kbd>Alt</kbd>+<kbd>E</kbd>. Change it under **Settings...** by
 pressing the combination you want. The hotkey is global, so it also works while
 the game has focus.
 
+If the hotkey does nothing in the game but **Scan now** in the tray menu works,
+Path of Exile is probably running as administrator: Windows does not pass its
+key presses on to a program without those rights. Run Logbook Lens as
+administrator too, or start the game without administrator rights. A game
+launched from an elevated Steam is elevated as well. The tool looks for this
+every few seconds and shows a warning box each time the game is opened that way.
+
 While the tool reads the window, a **Scanning rewards** plate sits over the
 reward region, so a press that arrived is never mistaken for one that did not.
 Every reward row the reader finds is outlined as soon as it is found, which is
@@ -211,9 +219,9 @@ cannot drop are listed per league in
 ```
 
 The domain layer (`matching.py`, `pricing.py`, `controller.py`, `config.py`,
-`hotkeys.py`, `updater.py`, `resources.py`) has no Qt imports, so it is tested
-without a screen. Qt lives in `capture.py`, `ocr.py`, `overlay.py`,
-`region_dialog.py`, `settings_dialog.py` and `app.py`.
+`hotkeys.py`, `elevation.py`, `updater.py`, `resources.py`) has no Qt imports,
+so it is tested without a screen. Qt lives in `capture.py`, `ocr.py`,
+`overlay.py`, `region_dialog.py`, `settings_dialog.py` and `app.py`.
 
 Running from source is a development build as far as the updater is concerned:
 Velopack has no installation to update, so **Settings...** reports *Updates
